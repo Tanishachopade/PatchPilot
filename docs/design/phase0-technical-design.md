@@ -1,6 +1,6 @@
 # PatchPilot — Phase 0 Technical Design
 
-Status: **proposal, awaiting approval**. Nothing in this document is implemented yet.
+Status: **Phase 0 decisions approved by the owner on 2026-12-10 (§8).** Nothing in this document is implemented yet.
 Date of environment inspection: 2026-12-09.
 
 ---
@@ -15,6 +15,8 @@ Date of environment inspection: 2026-12-09.
 | Existing config / code | None. There is no prior code to stay compatible with, so the architecture below is a clean design. |
 
 ## 2. Execution environment findings (measured, not assumed)
+
+Inspection date: 2026-12-09.
 
 | Component | Result | How verified |
 |---|---|---|
@@ -214,13 +216,71 @@ Dataset collection (toward 30–40 tasks) proceeds incrementally from Phase 4 on
 7. **Phase ordering**: `run_tests` (Phase 2) needs an executor that is formally a Phase 3 deliverable (see D4).
 8. **Hidden-test leakage**: if hidden tests sat in the workspace, the agent could read them and overfit. *Mitigation:* the grader injects them into a separate copy after the agent finishes, and a test asserts the agent's workspace never contains them.
 
-## 8. Decisions requiring approval
+## 8. Decisions (approved by the project owner, 2026-12-10)
 
-- **D1 Hosted LLM provider.** Recommendation: **Anthropic** (official `anthropic` SDK, native tool use, token usage reported per response). The alternative is OpenAI. The interface stays provider-independent either way. A key is only needed for real experiments (Phase 4/6), never for CI. The stronger/cheaper model pair for ablations would come from the same provider.
-- **D2 Structure deviations**: the `src/` layout, a `docker/` directory, and `config.py` at the package root.
-- **D3 Termination/outcome split** as in §3.3, adding `patch_submitted` and `token_budget_exceeded`.
-- **D4 Executor timing.** Recommendation: land a **minimal `DockerExecutor` in Phase 2**, so the Phase 2 end-to-end run executes real pytest in a network-less container, and harden it with security tests in Phase 3. The alternative is a fake executor only in Phase 2, which makes the demo less real. A host-subprocess executor is rejected in both options.
-- **D5 Config format**: TOML via stdlib `tomllib`, with no `pydantic-settings` or PyYAML.
-- **D6 Tooling**: `uv` + `uv.lock` for reproducible installs (pip also works from `pyproject.toml`). `ruff` + `mypy` in CI.
-- **D7 Benchmark sources.** Recommendation: small, permissively licensed, pure-Python libraries. Historical tasks come from real issue → fix-commit pairs, and synthetic tasks are injected bugs in pinned real repositories, labelled `synthetic_injected`. No specific historical issues are proposed yet; each one will be verified with source URLs in Phase 4. You may have preferred repositories.
-- **D8 Docker in this cloud environment**: should I add a session setup step that starts `dockerd` and pre-builds images, so future sessions don't repeat it manually?
+| ID | Decision | Effect on the design |
+|---|---|---|
+| D1 | **Anthropic**, via the official `anthropic` SDK. It is the **only** real provider to be implemented. | The `LLMProvider` interface stays provider-independent. The only implementations are `AnthropicProvider` and `ReplayProvider`. No OpenAI adapter. The stronger/cheaper ablation uses two Anthropic models. |
+| D2 | `src/` layout approved. | Structure as in §4. |
+| D3 | `termination_reason` kept separate from `outcome`. | As in §3.3. |
+| D4 | A minimal real Docker test runner in Phase 2, hardened in Phase 3. | Phase 2 `DockerExecutor`: argv-only commands, `--network none`, resource limits, non-root user, empty environment. Phase 3 adds the security test suite and further hardening (§9.3). No host-subprocess executor for repository code in any phase. |
+| D5 | TOML configuration via stdlib `tomllib`. | No `pydantic-settings`, no PyYAML. |
+| D6 | `uv` (+ `uv.lock`), Ruff, mypy. | Ruff and mypy run in CI alongside pytest. |
+| D7 | No preferred repositories. Start with a small, manageable set of permissively licensed Python repositories. | Dataset construction happens in **Phase 4**, not earlier. Each task's provenance is verified then. |
+| D8 | Automate Docker startup and image preparation where practical. The project must remain usable without cloud-specific automation. | See §8.1. |
+
+Additional constraints from the owner:
+- **Scope:** no features beyond the original PatchPilot scope.
+- **No real API calls in Phase 1:** do not request an LLM API key during Phase 1. Phase 1 uses only the replay provider.
+- **Container isolation:** the Docker restrictions are preserved, and host environment variables and credentials are never exposed to test containers.
+- **Documentation:** the Docker daemon's security limitations are documented accurately (§9).
+- **Phase gate:** each phase begins only after explicit approval.
+
+### 8.1 D8 plan (to be implemented when Docker is first needed, in Phase 2)
+- **`scripts/ensure_docker.sh`** (portable, idempotent):
+  - If `docker info` succeeds, it does nothing.
+  - Otherwise it prints how to start Docker on the user's platform.
+  - Only when it's explicitly run with `--start-daemon` as root on Linux, where `dockerd` is installed but not running, does it start `dockerd` in the background and wait for the socket. This is the case in this cloud container.
+
+  It never changes daemon configuration.
+- **`scripts/build_images.sh`**: builds the sandbox base image from `docker/`, with the base image pinned by digest. Network access exists only at build time. Pulls retry with backoff, because the Docker Hub 429 rate limit was observed.
+- **Optional cloud automation:**
+  - Either a cloud-environment setup script or a SessionStart hook that calls the two scripts above.
+  - This is an add-on: nothing in PatchPilot depends on it. Any machine with a running Docker daemon works.
+  - A cloud environment setup script is a platform setting that the owner approves separately.
+
+## 9. Docker isolation: security guarantees and limitations
+
+This section states what the planned Docker sandbox does and does **not** provide. "Verified" means it was observed in this environment on 2026-12-09. "Not verified" means it is expected from Docker's documented behaviour but has not yet been tested here.
+
+### 9.1 Properties of this environment's Docker daemon (observed via `docker info`)
+- **Root daemon:** `dockerd` runs **as root**. The daemon is not rootless.
+- **No user namespaces:** user-namespace remapping is **not enabled**. UID 0 inside a container is UID 0 on the host kernel.
+- **Seccomp only:** the only security option reported is the **builtin seccomp profile**. **No AppArmor or SELinux profile** is active.
+- **Cgroups and storage:** cgroup **v1** with the `cgroupfs` driver; overlayfs storage.
+- **Nested setup:** in this cloud session the daemon runs inside a platform-managed VM/container. That outer isolation belongs to the platform; PatchPilot does not provide it and cannot rely on it elsewhere.
+
+### 9.2 What the planned restrictions provide
+| Restriction | Purpose | Status here |
+|---|---|---|
+| `--network none` | No outbound network from test code (only loopback) | Verified |
+| `--memory` = `--memory-swap` | Hard memory cap, so a runaway test is OOM-killed | Verified (exit 137) |
+| `--pids-limit` | Limits fork bombs | Verified |
+| `--read-only` + tmpfs `/tmp` | Container root filesystem is not writable | Verified |
+| `--user 65534:65534` | Test code runs as an unprivileged user | Verified |
+| `--cap-drop ALL`, `no-new-privileges` | Removes Linux capabilities and blocks setuid escalation | Flags applied; effect not separately tested yet (Phase 3) |
+| Explicit, empty environment | Host variables and credentials (e.g. `GH_TOKEN`, `GITHUB_TOKEN`, which exist in this host env) never enter the container | Verified that the container env held only image defaults; Phase 3 adds an automated test |
+| `--cpus` | CPU throttling | **Not verified** |
+| Wall-clock timeout via `docker kill` | Bounds execution time | Planned (Phase 2) |
+
+### 9.3 Limitations (what Docker does **not** guarantee)
+1. **Shared kernel.** Containers share the host kernel. A kernel vulnerability can allow escape. Seccomp narrows the syscall surface but is not a complete defence.
+2. **Docker socket = root.** Any process that can use `/var/run/docker.sock` can start a container that mounts the host filesystem, which makes it root-equivalent. PatchPilot itself needs this access to start containers. The mitigation is architectural: the LLM never chooses Docker arguments, commands, images, or mounts. They are all fixed by PatchPilot code.
+3. **No user namespaces.** If test code escaped the container, it would map to host UIDs. Running as UID 65534 with no capabilities reduces, but does not remove, this risk. Rootless Docker or gVisor would be stronger; they are documented as future hardening and are not part of the current scope.
+4. **No AppArmor/SELinux** confinement in this environment.
+5. **Writable bind mount.** Test code can write anything into the mounted workspace, including **symlinks pointing outside it**. Afterwards, every host-side tool must therefore treat the workspace as untrusted. This is why path validation resolves symlinks before checking containment. Phase 3 will evaluate mounting the workspace **read-only** during test runs (with `PYTHONDONTWRITEBYTECODE=1` and `-p no:cacheprovider`).
+6. **Disk usage is not capped.** Writes to the bind mount are not limited by a quota on this overlayfs setup. tmpfs can be size-limited (`--tmpfs /tmp:size=…`); the workspace cannot, so a malicious test could fill the disk.
+7. **Covert and side channels** (timing, shared CPU caches) are not addressed.
+8. **Image trust.** Base images come from Docker Hub. Pinning by digest prevents silent changes but does not prove the image is benign.
+9. **Time-of-check/time-of-use on paths.** A path validated on the host could be swapped for a symlink before use if something else writes concurrently. Within PatchPilot, the workspace is written only by `apply_edit` and by test containers, and those never run concurrently with host-side tools.
+10. **Human review is the final control.** The sandbox limits what *running* a patch can do. It cannot stop the agent from *proposing* a harmful patch, which is why export needs approval and nothing is ever pushed automatically.
