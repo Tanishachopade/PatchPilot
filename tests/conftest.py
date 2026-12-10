@@ -6,10 +6,17 @@ the suite proves it needs neither a paid API call nor a credential.
 
 from __future__ import annotations
 
+import shutil
 import socket
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
+
+# Fixture repositories contain their own (deliberately failing) tests. They are
+# data for the agent, never part of PatchPilot's own test suite.
+collect_ignore_glob = ["fixtures/*"]
 
 
 class NetworkAccessError(RuntimeError):
@@ -30,3 +37,20 @@ def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _no_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+
+@pytest.fixture
+def source_repo(tmp_path: Path) -> Path:
+    """A fresh copy of the synthetic sample repository, outside the workspace."""
+    repo = tmp_path / "source"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "sample_repo", repo)
+    return repo
+
+
+@pytest.fixture
+def workspace(source_repo: Path) -> Iterator[Any]:
+    from patchpilot.sandbox.workspace import Workspace
+
+    ws = Workspace.create(source_repo)
+    yield ws
+    ws.cleanup()

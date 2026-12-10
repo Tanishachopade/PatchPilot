@@ -1,0 +1,322 @@
+"""Minimal Docker test runner (Phase 2; hardened further in Phase 3).
+
+Responsibilities are split between host and container:
+
+- Host (this module, trusted): builds the complete `docker run` argument list,
+  enforces the wall-clock timeout, caps captured output, and parses the JUnit
+  XML report.
+- Container (untrusted repository code): runs exactly
+  `python -m pytest <fixed options> <validated targets>` and nothing else.
+
+The model never chooses the image, command, mounts, environment or Docker
+options. It can only pass pytest targets, which `run_tests` validates first.
+
+Security-relevant choices fixed here (not configurable):
+  --network none, --cap-drop ALL, --security-opt no-new-privileges,
+  --read-only root filesystem with a small tmpfs /tmp, non-root --user 65534,
+  --pull never (a wrong image name can never pull from a registry),
+  workspace mounted READ-ONLY, no host environment variables passed in.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Sequence
+from enum import StrEnum
+from pathlib import Path
+from typing import Protocol
+
+from pydantic import BaseModel, ConfigDict, NonNegativeInt
+
+from patchpilot.config import SandboxConfig
+
+logger = logging.getLogger(__name__)
+
+CONTAINER_WORKSPACE = "/workspace"
+CONTAINER_OUTPUT = "/patchpilot-out"
+CONTAINER_USER = "65534:65534"
+JUNIT_FILENAME = "junit.xml"
+MAX_OUTPUT_BYTES = 64 * 1024
+MAX_JUNIT_BYTES = 5 * 1024 * 1024
+_KILL_TIMEOUT_S = 30.0
+# Environment for the docker CLI process itself (never forwarded into the container).
+_DOCKER_CLI_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "DOCKER_HOST",
+    "DOCKER_CONFIG",
+    "DOCKER_CONTEXT",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "XDG_RUNTIME_DIR",
+    "SYSTEMROOT",
+)
+
+
+class TestStatus(StrEnum):
+    PASSED = "passed"
+    FAILED = "failed"
+    NO_TESTS = "no_tests"
+    ERROR = "error"
+    TIMEOUT = "timeout"
+
+
+class TestCounts(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    total: NonNegativeInt
+    passed: NonNegativeInt
+    failed: NonNegativeInt
+    errors: NonNegativeInt
+    skipped: NonNegativeInt
+
+
+class TestRunResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: TestStatus
+    exit_code: int | None
+    counts: TestCounts | None
+    failing_tests: list[str]
+    duration_s: float
+    output_tail: str
+    output_truncated: bool
+    note: str = ""
+
+
+class TestRunnerError(Exception):
+    """The test environment itself is unusable (Docker missing, image absent, ...)."""
+
+
+class TestRunner(Protocol):
+    def run(self, workspace: Path, targets: Sequence[str]) -> TestRunResult: ...
+
+
+class ProcessResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    exit_code: int | None
+    output: str
+    timed_out: bool
+    truncated: bool
+
+
+ProcessRunner = Callable[[list[str], float, dict[str, str]], ProcessResult]
+
+
+def run_capped(argv: list[str], timeout_s: float, env: dict[str, str]) -> ProcessResult:
+    """Run a command, keeping only the last MAX_OUTPUT_BYTES of combined output."""
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
+    )
+    tail = bytearray()
+    total = 0
+
+    def _drain() -> None:
+        nonlocal total
+        assert proc.stdout is not None
+        while chunk := os.read(proc.stdout.fileno(), 65536):
+            total += len(chunk)
+            tail.extend(chunk)
+            if len(tail) > MAX_OUTPUT_BYTES:
+                del tail[: len(tail) - MAX_OUTPUT_BYTES]
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        exit_code: int | None = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        proc.wait()
+        exit_code = None
+    reader.join(timeout=5)
+    return ProcessResult(
+        exit_code=exit_code,
+        output=bytes(tail).decode("utf-8", errors="replace"),
+        timed_out=timed_out,
+        truncated=total > len(tail),
+    )
+
+
+def docker_cli_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.upper() in _DOCKER_CLI_ENV_KEYS}
+
+
+class DockerTestRunner:
+    def __init__(
+        self,
+        config: SandboxConfig,
+        *,
+        process_runner: ProcessRunner = run_capped,
+        which: Callable[[str], str | None] = shutil.which,
+    ) -> None:
+        self._config = config
+        self._run_process = process_runner
+        self._which = which
+        self._preflight_done = False
+
+    def build_command(
+        self, workspace: Path, output_dir: Path, container_name: str, targets: Sequence[str]
+    ) -> list[str]:
+        for path in (workspace, output_dir):
+            # --mount uses commas and '=' as separators; refuse paths that could inject options.
+            if "," in str(path) or "=" in str(path):
+                raise TestRunnerError(f"Unsupported characters in mount path: {path}")
+        cfg = self._config
+        return [
+            cfg.docker_binary, "run", "--rm",
+            "--name", container_name,
+            "--label", "patchpilot=test-run",
+            "--pull", "never",
+            "--network", "none",
+            "--cpus", str(cfg.cpus),
+            "--memory", f"{cfg.memory_mb}m",
+            "--memory-swap", f"{cfg.memory_mb}m",
+            "--pids-limit", str(cfg.pids_limit),
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--read-only",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+            "--user", CONTAINER_USER,
+            "--env", "PYTHONDONTWRITEBYTECODE=1",
+            "--env", "HOME=/tmp",
+            "--mount", f"type=bind,source={workspace},target={CONTAINER_WORKSPACE},readonly",
+            "--mount", f"type=bind,source={output_dir},target={CONTAINER_OUTPUT}",
+            "--workdir", CONTAINER_WORKSPACE,
+            cfg.image,
+            "python", "-m", "pytest",
+            "-q", "--tb=short", "-rfE", "--color=no",
+            "-p", "no:cacheprovider",
+            f"--junitxml={CONTAINER_OUTPUT}/{JUNIT_FILENAME}",
+            *targets,
+        ]  # fmt: skip
+
+    def _preflight(self) -> None:
+        if self._preflight_done:
+            return
+        if self._which(self._config.docker_binary) is None:
+            raise TestRunnerError(f"Docker CLI '{self._config.docker_binary}' not found on PATH")
+        result = self._run_process(
+            [self._config.docker_binary, "image", "inspect", "--format", "{{.Id}}",
+             self._config.image],
+            _KILL_TIMEOUT_S,
+            docker_cli_env(),
+        )  # fmt: skip
+        if result.exit_code != 0:
+            raise TestRunnerError(
+                f"Sandbox image '{self._config.image}' is not available (is Docker running? "
+                f"run scripts/build_images.sh): {result.output.strip()[-500:]}"
+            )
+        self._preflight_done = True
+
+    def run(self, workspace: Path, targets: Sequence[str]) -> TestRunResult:
+        self._preflight()
+        # The writable output dir sits inside a private (0700) parent, so other local
+        # users cannot plant files in it even though the dir itself must be writable
+        # by the container's unprivileged user.
+        private_parent = Path(tempfile.mkdtemp(prefix="patchpilot-run-"))
+        output_dir = private_parent / "out"
+        output_dir.mkdir()
+        output_dir.chmod(0o777)
+        container_name = f"patchpilot-test-{uuid.uuid4().hex[:12]}"
+        try:
+            argv = self.build_command(workspace, output_dir, container_name, targets)
+            started = time.monotonic()
+            result = self._run_process(argv, self._config.test_timeout_s, docker_cli_env())
+            duration = time.monotonic() - started
+            if result.timed_out:
+                self._kill(container_name)
+            return self._interpret(result, output_dir / JUNIT_FILENAME, duration)
+        finally:
+            shutil.rmtree(private_parent, ignore_errors=True)
+
+    def _kill(self, container_name: str) -> None:
+        kill = self._run_process(
+            [self._config.docker_binary, "kill", container_name], _KILL_TIMEOUT_S, docker_cli_env()
+        )
+        if kill.exit_code != 0:
+            logger.warning("docker kill %s failed: %s", container_name, kill.output.strip())
+
+    def _interpret(self, result: ProcessResult, junit: Path, duration: float) -> TestRunResult:
+        counts, failing, junit_note = read_junit(junit)
+        common = {
+            "exit_code": result.exit_code,
+            "counts": counts,
+            "failing_tests": failing,
+            "duration_s": round(duration, 3),
+            "output_tail": result.output,
+            "output_truncated": result.truncated,
+        }
+        if result.timed_out:
+            note = f"Test run exceeded {self._config.test_timeout_s}s and was killed."
+            return TestRunResult(status=TestStatus.TIMEOUT, note=note, **common)
+        code = result.exit_code
+        if code == 125:
+            # docker run itself failed (not the tests): an environment problem.
+            raise TestRunnerError(f"docker run failed: {result.output.strip()[-500:]}")
+        status = {0: TestStatus.PASSED, 1: TestStatus.FAILED, 5: TestStatus.NO_TESTS}.get(
+            code if code is not None else -1, TestStatus.ERROR
+        )
+        note = junit_note
+        if code == 137:
+            note = "Container was killed (exit 137); the memory limit may have been exceeded."
+        return TestRunResult(status=status, note=note, **common)
+
+
+def read_junit(path: Path) -> tuple[TestCounts | None, list[str], str]:
+    """Parse pytest's JUnit XML. The file is untrusted: no symlinks, size-capped."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None, [], "No JUnit report was produced."
+    except OSError as exc:
+        return None, [], f"JUnit report could not be opened safely: {exc.strerror}"
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JUNIT_BYTES:
+            return None, [], "JUnit report ignored (not a regular file or too large)."
+        data = handle.read()
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        return None, [], f"JUnit report could not be parsed: {exc}"
+    try:
+        return _summarize_junit(root)
+    except ValueError as exc:  # includes pydantic.ValidationError (e.g. negative counts)
+        return None, [], f"JUnit report has invalid values: {str(exc).splitlines()[0]}"
+
+
+def _summarize_junit(root: ET.Element) -> tuple[TestCounts, list[str], str]:
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    failing: list[str] = []
+    for suite in suites:
+        for key in totals:
+            totals[key] += int(suite.get(key, "0") or 0)
+        for case in suite.iter("testcase"):
+            problem = case.find("failure")
+            if problem is None:
+                problem = case.find("error")
+            if problem is not None:
+                message = (problem.get("message") or "").splitlines()[:1]
+                label = f"{case.get('classname', '')}::{case.get('name', '')}"
+                failing.append(f"{label} - {message[0][:200]}" if message else label)
+    counts = TestCounts(
+        total=totals["tests"],
+        passed=max(totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"], 0),
+        failed=totals["failures"],
+        errors=totals["errors"],
+        skipped=totals["skipped"],
+    )
+    return counts, failing, ""

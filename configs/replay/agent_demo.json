@@ -1,0 +1,64 @@
+{
+  "name": "agent_demo",
+  "description": "Scripted (not model-generated) agent run on tests/fixtures/sample_repo, a SYNTHETIC repository with an injected bug. Demonstrates exploring, a failing test run, an edit, a passing test run and submit_patch. The expect checks make the script fail if the tool results are not what the script assumes.",
+  "steps": [
+    {
+      "kind": "response",
+      "content": [
+        {"type": "text", "text": "I will look at the repository layout first."},
+        {"type": "tool_call", "id": "call_1", "name": "list_files", "arguments": {"path": "."}}
+      ],
+      "usage": {"input_tokens": 1200, "output_tokens": 40}
+    },
+    {
+      "kind": "response",
+      "expect": {"last_message_contains": "calculator.py"},
+      "content": [
+        {"type": "tool_call", "id": "call_2", "name": "search_code", "arguments": {"pattern": "def add"}}
+      ],
+      "usage": {"input_tokens": 1400, "output_tokens": 30}
+    },
+    {
+      "kind": "response",
+      "expect": {"last_message_contains": "calculator.py"},
+      "content": [
+        {"type": "tool_call", "id": "call_3", "name": "read_file", "arguments": {"path": "calculator.py"}}
+      ],
+      "usage": {"input_tokens": 1600, "output_tokens": 30}
+    },
+    {
+      "kind": "response",
+      "expect": {"last_message_contains": "return a - b"},
+      "content": [
+        {"type": "text", "text": "Run the tests first to confirm the failure."},
+        {"type": "tool_call", "id": "call_4", "name": "run_tests", "arguments": {}}
+      ],
+      "usage": {"input_tokens": 1900, "output_tokens": 30}
+    },
+    {
+      "kind": "response",
+      "expect": {"last_message_contains": "\"status\": \"failed\""},
+      "content": [
+        {"type": "text", "text": "test_add fails as described. Fixing the operator."},
+        {"type": "tool_call", "id": "call_5", "name": "apply_edit", "arguments": {"path": "calculator.py", "old_text": "return a - b  # injected bug: should be a + b", "new_text": "return a + b"}}
+      ],
+      "usage": {"input_tokens": 2300, "output_tokens": 60}
+    },
+    {
+      "kind": "response",
+      "expect": {"last_message_contains": "+    return a + b"},
+      "content": [
+        {"type": "tool_call", "id": "call_6", "name": "run_tests", "arguments": {}}
+      ],
+      "usage": {"input_tokens": 2500, "output_tokens": 20}
+    },
+    {
+      "kind": "response",
+      "expect": {"last_message_contains": "\"status\": \"passed\""},
+      "content": [
+        {"type": "tool_call", "id": "call_7", "name": "submit_patch", "arguments": {"summary": "Fix add() to return a + b instead of a - b."}}
+      ],
+      "usage": {"input_tokens": 2700, "output_tokens": 30}
+    }
+  ]
+}

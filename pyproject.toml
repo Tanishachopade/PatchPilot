@@ -31,6 +31,8 @@ packages = ["src/patchpilot"]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
+# Fixture repositories are test data that the agent edits, not project code.
+extend-exclude = ["tests/fixtures"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF"]
@@ -40,6 +42,7 @@ python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 files = ["src", "tests"]
+exclude = ["^tests/fixtures/"]
 
 [[tool.mypy.overrides]]
 module = "tests.*"
@@ -49,3 +52,6 @@ disallow_incomplete_defs = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+markers = [
+    "docker: needs a running Docker daemon and the sandbox image (skipped otherwise, unless PATCHPILOT_REQUIRE_DOCKER=1)",
+]

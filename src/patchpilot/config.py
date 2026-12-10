@@ -79,6 +79,27 @@ class AgentLimits(_StrictModel):
     max_wall_seconds: float = Field(default=900.0, gt=0)
     max_total_tokens: int = Field(default=500_000, gt=0)
     max_consecutive_invalid_outputs: int = Field(default=3, gt=0)
+    max_tool_calls: int = Field(default=60, gt=0)
+    max_consecutive_tool_errors: int = Field(default=5, gt=0)
+    max_identical_consecutive_calls: int = Field(default=3, ge=2)
+    # Optional. When set, a call whose cost cannot be computed stops the run
+    # (fail closed), because the limit could otherwise be exceeded silently.
+    max_cost_usd: float | None = Field(default=None, gt=0)
+
+
+class SandboxConfig(_StrictModel):
+    """Docker test-runner settings.
+
+    Network isolation, the non-root user, dropped capabilities and the read-only
+    filesystem are NOT configurable: they are fixed in `DockerTestRunner`.
+    """
+
+    image: str = Field(default="patchpilot-sandbox:py3.12", pattern=r"^[a-z0-9][a-z0-9._/:@-]*$")
+    cpus: float = Field(default=1.0, gt=0, le=16)
+    memory_mb: int = Field(default=1024, ge=64, le=16384)
+    pids_limit: int = Field(default=256, ge=16, le=4096)
+    test_timeout_s: float = Field(default=300.0, gt=0, le=3600)
+    docker_binary: str = Field(default="docker", min_length=1)
 
 
 class LoggingConfig(_StrictModel):
@@ -88,6 +109,7 @@ class LoggingConfig(_StrictModel):
 class PatchPilotConfig(_StrictModel):
     llm: LLMConfig = LLMConfig()
     agent: AgentLimits = AgentLimits()
+    sandbox: SandboxConfig = SandboxConfig()
     logging: LoggingConfig = LoggingConfig()
 
 

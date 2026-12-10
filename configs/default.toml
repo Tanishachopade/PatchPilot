@@ -26,6 +26,22 @@ max_test_runs = 5
 max_wall_seconds = 900.0
 max_total_tokens = 500000
 max_consecutive_invalid_outputs = 3
+max_tool_calls = 60
+max_consecutive_tool_errors = 5
+# The Nth identical tool call in a row is refused (loop protection).
+max_identical_consecutive_calls = 3
+# max_cost_usd: omitted (no cost limit). When set, a call whose cost cannot be
+# computed stops the run, so the limit can never be exceeded silently.
+
+[sandbox]
+# Built by scripts/build_images.sh. Network isolation, the non-root user, dropped
+# capabilities and the read-only root filesystem are fixed in code, not configurable.
+image = "patchpilot-sandbox:py3.12"
+cpus = 1.0
+memory_mb = 1024
+pids_limit = 256
+test_timeout_s = 300.0
+docker_binary = "docker"
 
 [logging]
 level = "INFO"

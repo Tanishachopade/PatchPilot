@@ -1,0 +1,363 @@
+"""The PatchPilot agent loop.
+
+One *step* is one LLM call. Each step:
+  1. check every limit (steps, wall clock, tokens, cost) -- stop if any is hit;
+  2. send the conversation and the tool specs to the provider;
+  3. validate each tool call the model made (registry);
+  4. execute valid calls, return a result for every call;
+  5. stop when the model submits a patch or a stopping condition fires.
+
+The loop is provider-independent (it only sees `LLMProvider` and the shared
+types) and tool-independent (it only sees the registry). It can never run
+unboundedly: `max_steps` caps LLM calls and `max_tool_calls` caps tool calls,
+and both are checked before the corresponding work starts.
+
+`termination_reason` records why the loop stopped. Whether the task was
+resolved is NOT decided here; `outcome` stays NOT_EVALUATED (design D3).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from patchpilot.agent.prompts import (
+    NO_TOOL_CALL_REMINDER,
+    PROMPT_VERSION,
+    SYSTEM_PROMPT,
+    initial_user_message,
+)
+from patchpilot.agent.result import (
+    AgentMetrics,
+    AgentResult,
+    AgentTask,
+    StepRecord,
+    ToolCallRecord,
+)
+from patchpilot.config import AgentLimits
+from patchpilot.domain import TerminationReason
+from patchpilot.llm.base import LLMProvider
+from patchpilot.llm.errors import LLMError
+from patchpilot.llm.pricing import PriceTable, estimate_cost_usd
+from patchpilot.llm.types import (
+    LLMRequest,
+    LLMResponse,
+    Message,
+    StopReason,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultBlock,
+)
+from patchpilot.tools.base import ToolContext
+from patchpilot.tools.registry import InvalidCall, ToolRegistry
+
+logger = logging.getLogger(__name__)
+_MAX_RECORDED_TEXT = 2000
+
+
+@dataclass
+class _RunState:
+    started: float
+    metrics: AgentMetrics = field(default_factory=AgentMetrics)
+    steps: list[StepRecord] = field(default_factory=list)
+    termination: TerminationReason | None = None
+    detail: str = ""
+    model: str | None = None
+    consecutive_invalid: int = 0
+    consecutive_tool_errors: int = 0
+    last_call_key: str | None = None
+    identical_count: int = 0
+
+    def stop(self, reason: TerminationReason, detail: str) -> None:
+        if self.termination is None:  # the first reason wins
+            self.termination = reason
+            self.detail = detail
+
+
+class AgentRunner:
+    def __init__(
+        self,
+        provider: LLMProvider,
+        registry: ToolRegistry,
+        limits: AgentLimits,
+        *,
+        price_table: PriceTable | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._provider = provider
+        self._registry = registry
+        self._limits = limits
+        self._prices = price_table if price_table is not None else PriceTable()
+        self._clock = clock
+
+    def run(self, task: AgentTask, ctx: ToolContext) -> AgentResult:
+        state = _RunState(started=self._clock())
+        messages = [
+            Message(role="user", content=[TextBlock(text=initial_user_message(task.issue))])
+        ]
+        tool_specs = self._registry.specs()
+        logger.info("Agent run started for task %s", task.task_id)
+
+        while state.termination is None:
+            self._check_budgets(state)
+            if state.termination is not None:
+                break
+            request = LLMRequest(system=SYSTEM_PROMPT, messages=messages, tools=tool_specs)
+            try:
+                response = self._provider.complete(request)
+            except LLMError as exc:
+                state.stop(TerminationReason.MODEL_ERROR, f"{exc.error_type}: {exc}")
+                break
+            step = self._record_response(state, response)
+            messages.append(response.as_assistant_message())
+
+            if response.stop_reason is StopReason.REFUSAL:
+                state.stop(TerminationReason.MODEL_ERROR, "The model refused the request")
+                break
+            if not response.tool_calls:
+                self._handle_missing_tool_call(state)
+                messages.append(
+                    Message(role="user", content=[TextBlock(text=NO_TOOL_CALL_REMINDER)])
+                )
+                continue
+
+            results: list[ToolResultBlock] = []
+            for call in response.tool_calls:
+                results.append(self._handle_call(call, ctx, state, step))
+                if state.termination is not None:
+                    break
+            messages.append(Message(role="user", content=list(results)))
+
+        assert state.termination is not None
+        state.metrics.wall_time_s = round(self._clock() - state.started, 3)
+        logger.info("Agent run finished: %s (%s)", state.termination.value, state.detail)
+        return AgentResult(
+            run_id=uuid.uuid4().hex,
+            task_id=task.task_id,
+            provider=self._provider.name,
+            model=state.model,
+            prompt_version=PROMPT_VERSION,
+            termination_reason=state.termination,
+            termination_detail=state.detail,
+            metrics=state.metrics,
+            steps=state.steps,
+            submission=ctx.submission,
+        )
+
+    # -- limits -------------------------------------------------------------------------
+
+    def _check_budgets(self, state: _RunState) -> None:
+        limits, m = self._limits, state.metrics
+        elapsed = self._clock() - state.started
+        if elapsed >= limits.max_wall_seconds:
+            state.stop(
+                TerminationReason.EXECUTION_TIMEOUT,
+                f"Wall-clock limit of {limits.max_wall_seconds}s reached",
+            )
+        elif m.steps >= limits.max_steps:
+            state.stop(
+                TerminationReason.MAX_STEPS_REACHED, f"Step limit of {limits.max_steps} reached"
+            )
+        elif m.total_tokens >= limits.max_total_tokens:
+            state.stop(
+                TerminationReason.TOKEN_BUDGET_EXCEEDED,
+                f"Token budget of {limits.max_total_tokens} reached ({m.total_tokens})",
+            )
+        elif limits.max_cost_usd is not None:
+            if m.calls_without_cost:
+                # Fail closed: an unknown cost could already exceed the limit.
+                state.stop(
+                    TerminationReason.TOKEN_BUDGET_EXCEEDED,
+                    "A cost limit is set but the cost of a call could not be computed",
+                )
+            elif m.known_cost_usd >= limits.max_cost_usd:
+                state.stop(
+                    TerminationReason.TOKEN_BUDGET_EXCEEDED,
+                    f"Cost limit of ${limits.max_cost_usd} reached",
+                )
+
+    # -- model responses ----------------------------------------------------------------
+
+    def _record_response(self, state: _RunState, response: LLMResponse) -> StepRecord:
+        m = state.metrics
+        m.steps += 1
+        state.model = state.model or response.model
+        usage = response.usage
+        if usage.input_tokens is None or usage.output_tokens is None:
+            m.calls_without_usage += 1
+        else:
+            m.input_tokens += usage.input_tokens
+            m.output_tokens += usage.output_tokens
+            m.total_tokens += usage.total_tokens or 0
+        cost = estimate_cost_usd(usage, response.model, self._prices)
+        if cost is None:
+            m.calls_without_cost += 1
+        else:
+            m.known_cost_usd += cost
+        step = StepRecord(
+            step=m.steps,
+            stop_reason=response.stop_reason,
+            raw_stop_reason=response.raw_stop_reason,
+            usage=usage,
+            attempts=response.attempts,
+            cost_usd=cost,
+            text=response.text[:_MAX_RECORDED_TEXT],
+        )
+        state.steps.append(step)
+        return step
+
+    def _handle_missing_tool_call(self, state: _RunState) -> None:
+        state.metrics.responses_without_tool_call += 1
+        state.consecutive_invalid += 1
+        if state.consecutive_invalid >= self._limits.max_consecutive_invalid_outputs:
+            state.stop(
+                TerminationReason.INVALID_OUTPUT,
+                f"{state.consecutive_invalid} consecutive responses without a valid tool call",
+            )
+
+    # -- tool calls ---------------------------------------------------------------------
+
+    def _handle_call(
+        self, call: ToolCallBlock, ctx: ToolContext, state: _RunState, step: StepRecord
+    ) -> ToolResultBlock:
+        limits, m = self._limits, state.metrics
+        m.tool_calls += 1
+
+        def refuse(reason: TerminationReason, detail: str) -> ToolResultBlock:
+            state.stop(reason, detail)
+            step.tool_calls.append(
+                ToolCallRecord(
+                    call_id=call.id,
+                    tool=call.name,
+                    arguments=call.arguments,
+                    status="refused",
+                    error_message=detail,
+                )
+            )
+            return _error_block(call.id, "refused", detail)
+
+        if m.tool_calls > limits.max_tool_calls:
+            return refuse(
+                TerminationReason.MAX_STEPS_REACHED,
+                f"Tool-call limit of {limits.max_tool_calls} reached",
+            )
+        if self._clock() - state.started >= limits.max_wall_seconds:
+            return refuse(
+                TerminationReason.EXECUTION_TIMEOUT,
+                f"Wall-clock limit of {limits.max_wall_seconds}s reached",
+            )
+
+        checked = self._registry.validate(call)
+        if isinstance(checked, InvalidCall):
+            m.invalid_tool_calls += 1
+            state.consecutive_invalid += 1
+            step.tool_calls.append(
+                ToolCallRecord(
+                    call_id=call.id,
+                    tool=call.name,
+                    arguments=call.arguments,
+                    status="invalid",
+                    error_code=checked.code,
+                    error_message=checked.message,
+                )
+            )
+            if state.consecutive_invalid >= limits.max_consecutive_invalid_outputs:
+                state.stop(
+                    TerminationReason.INVALID_OUTPUT,
+                    f"{state.consecutive_invalid} consecutive invalid tool calls",
+                )
+            return checked.to_result_block()
+        state.consecutive_invalid = 0
+        m.valid_tool_calls += 1
+
+        # Loop protection: refuse the Nth identical call in a row.
+        key = json.dumps([call.name, checked.arguments.model_dump(mode="json")], sort_keys=True)
+        state.identical_count = state.identical_count + 1 if key == state.last_call_key else 1
+        state.last_call_key = key
+        if state.identical_count >= limits.max_identical_consecutive_calls:
+            message = (
+                f"Refused: this exact call was made {state.identical_count} times in a "
+                "row. Try a different approach."
+            )
+            m.tool_errors += 1
+            self._count_tool_error(state, fatal=False)
+            step.tool_calls.append(
+                ToolCallRecord(
+                    call_id=call.id,
+                    tool=call.name,
+                    arguments=call.arguments,
+                    status="error",
+                    error_code="repeated_call",
+                    error_message=message,
+                )
+            )
+            return _error_block(call.id, "repeated_call", message)
+
+        if call.name == "run_tests":
+            if m.test_runs >= limits.max_test_runs:
+                return refuse(
+                    TerminationReason.MAX_RETRIES_REACHED,
+                    f"Test-run limit of {limits.max_test_runs} reached",
+                )
+            m.test_runs += 1
+
+        try:
+            execution = self._registry.execute(checked, ctx)
+        except Exception as exc:
+            # Not a ToolError: this is a PatchPilot bug. Log it with the traceback,
+            # record it, and stop the run; never continue in an unknown state.
+            logger.exception("Unexpected error in tool %s", call.name)
+            detail = f"Internal error in {call.name}: {type(exc).__name__}: {exc}"
+            state.stop(TerminationReason.TOOL_ERROR, detail)
+            step.tool_calls.append(
+                ToolCallRecord(
+                    call_id=call.id,
+                    tool=call.name,
+                    arguments=call.arguments,
+                    status="error",
+                    error_code="internal_error",
+                    error_message=detail,
+                )
+            )
+            return _error_block(call.id, "internal_error", detail)
+
+        step.tool_calls.append(
+            ToolCallRecord(
+                call_id=call.id,
+                tool=call.name,
+                arguments=call.arguments,
+                status=execution.status,
+                error_code=execution.error_code,
+                error_message=execution.error_message,
+                duration_s=execution.duration_s,
+            )
+        )
+        if execution.status == "error":
+            m.tool_errors += 1
+            self._count_tool_error(
+                state, fatal=execution.fatal, detail=f"{call.name}: {execution.error_message}"
+            )
+        else:
+            state.consecutive_tool_errors = 0
+            if call.name == "submit_patch":
+                state.stop(TerminationReason.PATCH_SUBMITTED, "The model submitted a patch")
+        return execution.to_result_block()
+
+    def _count_tool_error(self, state: _RunState, *, fatal: bool, detail: str = "") -> None:
+        state.consecutive_tool_errors += 1
+        if fatal:
+            state.stop(TerminationReason.TOOL_ERROR, f"Fatal tool error: {detail}")
+        elif state.consecutive_tool_errors >= self._limits.max_consecutive_tool_errors:
+            state.stop(
+                TerminationReason.TOOL_ERROR,
+                f"{state.consecutive_tool_errors} consecutive tool errors",
+            )
+
+
+def _error_block(call_id: str, code: str, message: str) -> ToolResultBlock:
+    body = json.dumps({"error": code, "message": message})
+    return ToolResultBlock(tool_call_id=call_id, content=body, is_error=True)
