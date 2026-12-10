@@ -1,62 +1,113 @@
 # PatchPilot — Project Status
 
 ## Current phase
-**Phase 0: Repository inspection and technical design.** Design decisions D1–D8 have been approved and recorded. **Phase 1 has not started** and will begin only after explicit approval.
+**Phase 1: Foundation.** Implementation complete; **awaiting review and explicit approval.**
+Phase 2 has **not** started.
 
 ## Approval status
 | Phase | Status |
 |---|---|
-| 0 Inspection & design | Decisions D1–D8 approved 2026-12-10; awaiting explicit approval to begin Phase 1 |
-| 1–6 | Not started |
+| 0 Inspection & design | Approved (decisions D1–D8, see `docs/design/phase0-technical-design.md` §8) |
+| 1 Foundation | Submitted for review, not yet approved |
+| 2–6 | Not started |
 
-## Completed work (Phase 0)
-- Inspected the repository. Both the local repository and `github.com/Tanishachopade/PatchPilot` are empty (no commits, no files).
-- Inspected the execution environment and verified the required tooling by running it, not by assuming (details in `docs/design/phase0-technical-design.md` §2):
-  - Python 3.12.3 is available (the default `python3` is 3.13, so 3.12 must be selected explicitly). uv 0.11.32, ripgrep 14.1.0, git 2.43.0, and SQLite 3.45.1 are present.
-  - Docker 29.9.3. The daemon is **not running by default**; it was started manually and works.
-  - The following were verified in a test container: `--network none` blocks outbound traffic, the memory limit triggers an OOM kill (exit 137), the PID limit blocks fork, the read-only rootfs blocks writes, the non-root user is uid 65534, and the host env is not inherited.
-  - Docker Hub returned one HTTP 429 rate-limit error. The retry succeeded.
-  - All proposed Python dependencies installed successfully from PyPI. The Jaeger image pulls.
-  - No LLM API key is present (expected). Host GitHub tokens are present in the environment, so the sandbox must not inherit host env.
-- Wrote the architecture proposal, directory structure, phase plan, risks, and open decisions.
+## Implemented functionality (Phase 1)
+- **Project setup:**
+  - `src/` layout, `pyproject.toml` (hatchling), `uv.lock`, Python pinned to 3.12 (`>=3.12,<3.13`);
+  - Ruff, strict mypy and pytest configured.
+- **Configuration** (`config.py`):
+  - Pydantic models: `LLMConfig`, `RetryConfig`, `AgentLimits`, `LoggingConfig`;
+  - loaded from TOML;
+  - unknown keys rejected, so `api_key` in a file is an error;
+  - models are frozen (immutable).
+- **Provider default:** `provider = "replay"`, so a paid call needs explicit opt-in.
+- **Credentials:** `ANTHROPIC_API_KEY` is read only from the environment, as a masked `SecretStr`.
+- **Domain vocabulary** (`domain.py`): `TerminationReason` and `Outcome` kept separate (D3).
+- **Logging** (`log.py`): stderr handler with a redaction filter that removes known secrets and `sk-ant-…` strings, including those in exception tracebacks.
+- **LLM layer** (`llm/`):
+  - `types.py`: provider-independent messages and blocks (text, tool call, tool result, opaque provider block). Role rules are validated. `Usage` uses `None` for "not reported", and `LLMResponse` carries the attempt count.
+  - `errors.py`: retryable versus fatal error hierarchy.
+  - `base.py`: the `LLMProvider` protocol.
+  - `retry.py`: `RetryingProvider`, using exponential backoff with full jitter. It honours `retry-after` up to the policy cap, has bounded attempts, and takes injectable sleep and RNG for deterministic tests.
+  - `replay.py`: deterministic `ReplayProvider` driven by a JSON script. It can return responses, valid or invalid tool calls, scripted errors and missing usage, and can check the contents of each request. It also detects running past the end of the script.
+  - `anthropic_provider.py`: Anthropic Messages API adapter. It maps requests and responses (thinking blocks are kept opaque and echoed back verbatim), normalises stop reasons, translates SDK errors, reads `retry-after`, and disables the SDK's own retries.
+  - `pricing.py`: cost estimate from `configs/pricing.toml`. An unknown model or price gives `None`.
+  - `factory.py`: builds the configured provider wrapped in `RetryingProvider`. The Anthropic provider requires the key.
+- **CLI** (`cli.py`, Typer):
+  - `patchpilot version`;
+  - `patchpilot config show` (reports only whether the key is set or not set);
+  - `patchpilot llm smoke --script …` (drives the replay provider through the retry wrapper and cost estimation).
+- **CI** (`.github/workflows/ci.yml`): Ruff lint, Ruff format check, strict mypy, pytest, and the CLI smoke test, on Python 3.12 with `ANTHROPIC_API_KEY` empty.
 
-## Files changed
-| File | Change |
+## Files changed in Phase 1
+Created:
+- **Project files:** `pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`
+- **Package:** `src/patchpilot/{__init__,__main__,cli,config,domain,log}.py`, `src/patchpilot/py.typed`
+- **LLM layer:** `src/patchpilot/llm/{__init__,base,types,errors,retry,replay,anthropic_provider,pricing,factory}.py`
+- **Configs:** `configs/default.toml`, `configs/pricing.toml`, `configs/replay/smoke.json`
+- **Tests:** `tests/conftest.py`, `tests/unit/test_{config,domain_and_logging,llm_types,replay,retry,anthropic_provider,pricing_and_factory,cli}.py`
+- **CI:** `.github/workflows/ci.yml`
+
+Modified: `README.md` (rewritten for Phase 1), `PROJECT_STATUS.md` (this file).
+Deleted: none.
+
+## Tests executed (actual results, 2026-12-10)
+| Command | Result |
 |---|---|
-| `PROJECT_STATUS.md` | Created (this file) |
-| `docs/design/phase0-technical-design.md` | Created: full technical design. Updated 2026-12-10 with the approved decisions (§8), the D8 automation plan (§8.1), and the Docker isolation guarantees and limitations (§9) |
+| `uv run pytest` | **114 passed, 0 failed, 0 skipped** |
+| `uv run ruff check` | All checks passed |
+| `uv run ruff format --check` | 29 files already formatted |
+| `uv run mypy` (strict, `src` + `tests`) | No issues in 26 source files |
+| `uv run patchpilot llm smoke --script configs/replay/smoke.json` | Exit 0; 3 calls, 1 retried rate-limit, 1 call with usage unavailable |
+| All of the above in a clean copy of the tracked files with `uv sync --locked` (CI simulation) | All passed |
+| Mutation check: 4 bugs injected one at a time (retry bound, overloaded mapping, redaction, missing usage → 0) | Each made at least one test fail; restored code passes |
 
-No application code was written.
+Tests per file:
+| File | Tests |
+|---|---|
+| `test_anthropic_provider.py` | 29 |
+| `test_replay.py` | 23 |
+| `test_config.py` | 17 |
+| `test_llm_types.py` | 14 |
+| `test_pricing_and_factory.py` | 10 |
+| `test_retry.py` | 9 |
+| `test_cli.py` | 6 |
+| `test_domain_and_logging.py` | 6 |
 
-## Tests executed
-No project tests exist yet (no code). These environment verification commands were executed, and all passed:
-- `docker run --network none ... python -c "urllib.request.urlopen(...)"` → URLError (network blocked)
-- `docker run --memory 64m --memory-swap 64m ...` allocating 200 MB → exit 137 (OOM-killed)
-- `docker run --pids-limit 16 ...` fork loop → BlockingIOError after 15 forks
-- `docker run --read-only --user 65534:65534 --cap-drop ALL ...` → rootfs write blocked, uid 65534
-- `uv pip install pydantic typer opentelemetry-sdk opentelemetry-exporter-otlp-proto-http streamlit pytest anthropic openai` → success
+**The GitHub Actions workflow has not yet run on GitHub.** It was validated locally (YAML parse plus a step-by-step clean-copy simulation) only.
 
-## Recorded decisions (approved 2026-12-10, details in design doc §8)
-- D1: Anthropic, official SDK, is the only real provider. The provider-independent interface is kept, and the replay provider is used for tests and CI.
-- D2: `src/` layout.
-- D3: `termination_reason` is kept separate from `outcome`.
-- D4: a minimal real Docker test runner in Phase 2, hardened in Phase 3.
-- D5: TOML via `tomllib`.
-- D6: uv, Ruff, mypy.
-- D7: a small set of permissively licensed Python repositories. Dataset construction happens in Phase 4.
-- D8: Docker startup and image preparation are automated where practical (scripts, plus an optional cloud hook). The project stays usable on any machine with a running Docker daemon.
-
-Constraints: no features beyond the original scope. No LLM API key is requested in Phase 1. Docker restrictions are preserved, and host env/credentials are never exposed to containers.
+## Implementation decisions made within the approved design
+- **PatchPilot owns retries; the SDK's retries are off (`max_retries=0`).** The Anthropic SDK reference recommends relying on the SDK's built-in retries. PatchPilot instead uses one provider-independent policy, so that:
+  - every attempt is counted (an evaluation metric);
+  - the replay provider can exercise retry behaviour deterministically.
+- **No `tool_choice`, no default `temperature`.** Current Anthropic models reject forced tool choice and sampling parameters with HTTP 400. Both are optional and only sent when set. The agent (Phase 2) must handle responses with no tool call.
+- **`strict: true` tool schemas are not sent yet.** PatchPilot validates tool arguments with Pydantic itself. Whether strict mode suits the six tools' schemas is to be checked in Phase 2.
+- **Server-side refusal fallbacks are not enabled.** The SDK reference recommends them by default for this model family. For an evaluation they would silently substitute a different model and confound results, so a refusal is recorded as `stop_reason=refusal` instead. This is open for the owner to override.
+- **Price entries** for `claude-opus-5-5` and `claude-sonnet-5-5` come from Anthropic's Claude API reference (model table cached 2026-11-03), with source and date recorded. Cache-write prices were not stated, so they are left out, and such calls report the cost as unavailable.
 
 ## Outstanding issues
-- **GitHub push is blocked (HTTP 403).** The Phase 0 commits exist only locally, on branch `claude/wizardly-goldberg-xxsdc5`. GitHub reports that Claude has no access to `Tanishachopade/PatchPilot` for the organization. Fix: reconnect GitHub at https://claude.ai/connect-github and install the Claude GitHub App on the repository. Last attempt: 2026-12-10, still blocked.
-- The local commits live in an ephemeral cloud container. If the container is reclaimed before the push succeeds, they would be lost (they are small and can be recreated).
+- **Anthropic adapter not checked against the real API:** it has never made a real request (by instruction). Request shape, thinking-block echo and `_request_id` extraction are verified only against SDK types and fakes.
+- **CI on GitHub:** the workflow is unverified on GitHub until the branch is pushed and a run completes.
 
 ## Known limitations
-- The Docker daemon must be started manually in this cloud environment, which is ephemeral.
-- Docker Hub rate limits can interrupt image pulls.
-- No LLM API key is available. Real-model experiments are blocked until one is provided; CI never needs one.
-- The Docker daemon here runs as root, without user-namespace remapping and without AppArmor/SELinux (only the builtin seccomp profile). The Docker socket is root-equivalent. Containers share the host kernel. Disk writes to the bind-mounted workspace are not capped. CPU limits are not yet verified. The full list is in the design doc §9.
+- No agent, tools, sandbox, evaluation, tracing, storage or dashboard yet (Phases 2–5).
+- The `smoke` command answers scripted tool calls with a fixed "not implemented in Phase 1" tool result. It tests the provider stack, not an agent.
+- **Redaction coverage:**
+  - log redaction only covers the patchpilot logger, known secrets, and the `sk-ant-` key pattern;
+  - it is defence in depth, not a guarantee.
+- **Cost figures:**
+  - every cost is an estimate from a manually maintained price table;
+  - Anthropic prices can change.
+- **Docker** limitations are listed in the design doc §9 (Docker is not used in Phase 1).
 
 ## Next phase
-Phase 1, Foundation: project skeleton, pyproject/uv, config and domain models, LLM interface, replay provider, logging, Typer CLI, unit tests, and the CI workflow. It **starts only after explicit approval** and, per the owner's instruction, only once the Phase 0 documents are pushed, or the push blockage has been clearly reported.
+Phase 2, Agent and tools:
+- agent state and loop;
+- structured decisions;
+- the six controlled tools and the tool registry;
+- iteration limits and termination;
+- a minimal Docker test runner (D4);
+- `scripts/ensure_docker.sh` and `scripts/build_images.sh` (D8);
+- replay-driven agent tests.
+
+It **starts only after explicit approval of Phase 1.**

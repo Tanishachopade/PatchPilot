@@ -1,0 +1,31 @@
+# PatchPilot default configuration.
+# Secrets never go in this file: credentials are read from environment variables
+# (ANTHROPIC_API_KEY). Unknown keys are rejected, including "api_key".
+# A test asserts this file matches the built-in defaults, so the two cannot drift apart.
+
+[llm]
+# "replay" (deterministic, offline) is the default so no configuration can make a
+# paid API call by accident. Real runs must explicitly set provider = "anthropic".
+provider = "replay"
+model = "claude-opus-5-5"
+max_output_tokens = 16000
+request_timeout_s = 300.0
+# temperature: omitted. Current Anthropic models reject sampling parameters (HTTP 400).
+# effort: omitted, so the API default applies. Options: low, medium, high, xhigh, max.
+
+[llm.retry]
+max_retries = 3
+initial_backoff_s = 1.0
+max_backoff_s = 30.0
+multiplier = 2.0
+
+[agent]
+# Initial limits, not tuned values.
+max_steps = 30
+max_test_runs = 5
+max_wall_seconds = 900.0
+max_total_tokens = 500000
+max_consecutive_invalid_outputs = 3
+
+[logging]
+level = "INFO"

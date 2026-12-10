@@ -1,0 +1,31 @@
+{
+  "name": "smoke",
+  "description": "Phase 1 smoke script: exercises tool calls, a transient error that is retried, missing usage, and a final text answer. No agent or tools exist yet; this only drives the provider through the CLI.",
+  "steps": [
+    {
+      "kind": "response",
+      "content": [
+        {"type": "text", "text": "I will look at the repository layout first."},
+        {"type": "tool_call", "name": "list_files", "arguments": {"path": "."}}
+      ],
+      "usage": {"input_tokens": 1200, "output_tokens": 45}
+    },
+    {
+      "kind": "error",
+      "error": "rate_limit",
+      "message": "scripted 429 to demonstrate retry",
+      "retry_after_s": 0.1
+    },
+    {
+      "kind": "response",
+      "content": [
+        {"type": "tool_call", "name": "read_file", "arguments": {"path": "src/app.py"}}
+      ]
+    },
+    {
+      "kind": "response",
+      "content": [{"type": "text", "text": "Smoke run complete."}],
+      "usage": {"input_tokens": 1500, "output_tokens": 12}
+    }
+  ]
+}

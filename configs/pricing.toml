@@ -1,0 +1,20 @@
+# Price table used for cost ESTIMATES (USD per million tokens).
+# Every entry records where its numbers came from. Verify against Anthropic's
+# official pricing page before publishing any cost figure.
+# A model not listed here gets an "unavailable" cost, never a guessed one.
+# cache_write_per_mtok is omitted because the source did not state it; a call that
+# writes to the prompt cache therefore gets an "unavailable" cost.
+
+[models.claude-opus-5-5]
+input_per_mtok = 4.00
+output_per_mtok = 20.00
+cache_read_per_mtok = 0.20
+source = "Anthropic Claude API reference (claude-api skill), model table cached 2026-11-03"
+retrieved = 2026-12-10
+
+[models.claude-sonnet-5-5]
+input_per_mtok = 2.00
+output_per_mtok = 10.00
+cache_read_per_mtok = 0.10
+source = "Anthropic Claude API reference (claude-api skill), model table cached 2026-11-03"
+retrieved = 2026-12-10
