@@ -117,6 +117,17 @@ class ToolRegistry:
             return InvalidCall(call.id, call.name, "invalid_arguments", _summarize(exc))
         return ValidatedCall(call.id, tool, arguments)
 
+    def bind(self, call_id: str, name: str, arguments: ToolInput) -> ValidatedCall:
+        """Re-attach already-validated arguments to their registered tool.
+
+        Refuses (ValueError) an unregistered tool or arguments of the wrong input
+        model, so arguments validated for one tool can never run another.
+        """
+        tool = self._tools.get(name)
+        if tool is None or type(arguments) is not tool.input_model:
+            raise ValueError(f"Arguments were not validated for registered tool '{name}'")
+        return ValidatedCall(call_id, tool, arguments)
+
     def execute(self, call: ValidatedCall, ctx: ToolContext) -> ToolExecution:
         """Run a validated call. Expected failures (`ToolError`) become structured
         results; any other exception is a PatchPilot bug and propagates."""

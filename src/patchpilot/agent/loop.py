@@ -3,8 +3,9 @@
 One *step* is one LLM call. Each step:
   1. check every limit (steps, wall clock, tokens, cost) -- stop if any is hit;
   2. send the conversation and the tool specs to the provider;
-  3. validate each tool call the model made (registry);
-  4. execute valid calls, return a result for every call;
+  3. turn the response into an `AgentDecision` (rationale + actions), validating
+     every requested action against its tool's strict input schema;
+  4. execute the valid actions, return a result for every action;
   5. stop when the model submits a patch or a stopping condition fires.
 
 The loop is provider-independent (it only sees `LLMProvider` and the shared
@@ -25,6 +26,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from patchpilot.agent.decision import AgentDecision, RejectedAction, ToolAction, decide
 from patchpilot.agent.prompts import (
     NO_TOOL_CALL_REMINDER,
     PROMPT_VERSION,
@@ -49,14 +51,12 @@ from patchpilot.llm.types import (
     Message,
     StopReason,
     TextBlock,
-    ToolCallBlock,
     ToolResultBlock,
 )
 from patchpilot.tools.base import ToolContext
-from patchpilot.tools.registry import InvalidCall, ToolRegistry
+from patchpilot.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
-_MAX_RECORDED_TEXT = 2000
 
 
 @dataclass
@@ -112,13 +112,14 @@ class AgentRunner:
             except LLMError as exc:
                 state.stop(TerminationReason.MODEL_ERROR, f"{exc.error_type}: {exc}")
                 break
-            step = self._record_response(state, response)
+            decision = decide(response, self._registry)
+            step = self._record_response(state, response, decision)
             messages.append(response.as_assistant_message())
 
             if response.stop_reason is StopReason.REFUSAL:
                 state.stop(TerminationReason.MODEL_ERROR, "The model refused the request")
                 break
-            if not response.tool_calls:
+            if not decision.has_actions:
                 self._handle_missing_tool_call(state)
                 messages.append(
                     Message(role="user", content=[TextBlock(text=NO_TOOL_CALL_REMINDER)])
@@ -126,8 +127,8 @@ class AgentRunner:
                 continue
 
             results: list[ToolResultBlock] = []
-            for call in response.tool_calls:
-                results.append(self._handle_call(call, ctx, state, step))
+            for action in decision.actions:
+                results.append(self._handle_action(action, ctx, state, step))
                 if state.termination is not None:
                     break
             messages.append(Message(role="user", content=list(results)))
@@ -182,7 +183,9 @@ class AgentRunner:
 
     # -- model responses ----------------------------------------------------------------
 
-    def _record_response(self, state: _RunState, response: LLMResponse) -> StepRecord:
+    def _record_response(
+        self, state: _RunState, response: LLMResponse, decision: AgentDecision
+    ) -> StepRecord:
         m = state.metrics
         m.steps += 1
         state.model = state.model or response.model
@@ -205,7 +208,7 @@ class AgentRunner:
             usage=usage,
             attempts=response.attempts,
             cost_usd=cost,
-            text=response.text[:_MAX_RECORDED_TEXT],
+            rationale=decision.rationale,
         )
         state.steps.append(step)
         return step
@@ -221,24 +224,35 @@ class AgentRunner:
 
     # -- tool calls ---------------------------------------------------------------------
 
-    def _handle_call(
-        self, call: ToolCallBlock, ctx: ToolContext, state: _RunState, step: StepRecord
+    def _handle_action(
+        self,
+        action: ToolAction | RejectedAction,
+        ctx: ToolContext,
+        state: _RunState,
+        step: StepRecord,
     ) -> ToolResultBlock:
         limits, m = self._limits, state.metrics
         m.tool_calls += 1
+        # For the trajectory record: validated arguments (defaults filled in), or the
+        # raw arguments as the model sent them when the action was rejected.
+        raw_arguments = (
+            action.raw_arguments
+            if isinstance(action, RejectedAction)
+            else action.arguments.model_dump(mode="json")
+        )
 
         def refuse(reason: TerminationReason, detail: str) -> ToolResultBlock:
             state.stop(reason, detail)
             step.tool_calls.append(
                 ToolCallRecord(
-                    call_id=call.id,
-                    tool=call.name,
-                    arguments=call.arguments,
+                    call_id=action.call_id,
+                    tool=action.tool,
+                    arguments=raw_arguments,
                     status="refused",
                     error_message=detail,
                 )
             )
-            return _error_block(call.id, "refused", detail)
+            return _error_block(action.call_id, "refused", detail)
 
         if m.tool_calls > limits.max_tool_calls:
             return refuse(
@@ -251,18 +265,17 @@ class AgentRunner:
                 f"Wall-clock limit of {limits.max_wall_seconds}s reached",
             )
 
-        checked = self._registry.validate(call)
-        if isinstance(checked, InvalidCall):
+        if isinstance(action, RejectedAction):
             m.invalid_tool_calls += 1
             state.consecutive_invalid += 1
             step.tool_calls.append(
                 ToolCallRecord(
-                    call_id=call.id,
-                    tool=call.name,
-                    arguments=call.arguments,
+                    call_id=action.call_id,
+                    tool=action.tool,
+                    arguments=raw_arguments,
                     status="invalid",
-                    error_code=checked.code,
-                    error_message=checked.message,
+                    error_code=action.code,
+                    error_message=action.message,
                 )
             )
             if state.consecutive_invalid >= limits.max_consecutive_invalid_outputs:
@@ -270,12 +283,12 @@ class AgentRunner:
                     TerminationReason.INVALID_OUTPUT,
                     f"{state.consecutive_invalid} consecutive invalid tool calls",
                 )
-            return checked.to_result_block()
+            return action.to_result_block()
         state.consecutive_invalid = 0
         m.valid_tool_calls += 1
 
         # Loop protection: refuse the Nth identical call in a row.
-        key = json.dumps([call.name, checked.arguments.model_dump(mode="json")], sort_keys=True)
+        key = json.dumps([action.tool, raw_arguments], sort_keys=True)
         state.identical_count = state.identical_count + 1 if key == state.last_call_key else 1
         state.last_call_key = key
         if state.identical_count >= limits.max_identical_consecutive_calls:
@@ -287,17 +300,17 @@ class AgentRunner:
             self._count_tool_error(state, fatal=False)
             step.tool_calls.append(
                 ToolCallRecord(
-                    call_id=call.id,
-                    tool=call.name,
-                    arguments=call.arguments,
+                    call_id=action.call_id,
+                    tool=action.tool,
+                    arguments=raw_arguments,
                     status="error",
                     error_code="repeated_call",
                     error_message=message,
                 )
             )
-            return _error_block(call.id, "repeated_call", message)
+            return _error_block(action.call_id, "repeated_call", message)
 
-        if call.name == "run_tests":
+        if action.tool == "run_tests":
             if m.test_runs >= limits.max_test_runs:
                 return refuse(
                     TerminationReason.MAX_RETRIES_REACHED,
@@ -306,30 +319,31 @@ class AgentRunner:
             m.test_runs += 1
 
         try:
-            execution = self._registry.execute(checked, ctx)
+            bound = self._registry.bind(action.call_id, action.tool, action.arguments)
+            execution = self._registry.execute(bound, ctx)
         except Exception as exc:
             # Not a ToolError: this is a PatchPilot bug. Log it with the traceback,
             # record it, and stop the run; never continue in an unknown state.
-            logger.exception("Unexpected error in tool %s", call.name)
-            detail = f"Internal error in {call.name}: {type(exc).__name__}: {exc}"
+            logger.exception("Unexpected error in tool %s", action.tool)
+            detail = f"Internal error in {action.tool}: {type(exc).__name__}: {exc}"
             state.stop(TerminationReason.TOOL_ERROR, detail)
             step.tool_calls.append(
                 ToolCallRecord(
-                    call_id=call.id,
-                    tool=call.name,
-                    arguments=call.arguments,
+                    call_id=action.call_id,
+                    tool=action.tool,
+                    arguments=raw_arguments,
                     status="error",
                     error_code="internal_error",
                     error_message=detail,
                 )
             )
-            return _error_block(call.id, "internal_error", detail)
+            return _error_block(action.call_id, "internal_error", detail)
 
         step.tool_calls.append(
             ToolCallRecord(
-                call_id=call.id,
-                tool=call.name,
-                arguments=call.arguments,
+                call_id=action.call_id,
+                tool=action.tool,
+                arguments=raw_arguments,
                 status=execution.status,
                 error_code=execution.error_code,
                 error_message=execution.error_message,
@@ -339,11 +353,11 @@ class AgentRunner:
         if execution.status == "error":
             m.tool_errors += 1
             self._count_tool_error(
-                state, fatal=execution.fatal, detail=f"{call.name}: {execution.error_message}"
+                state, fatal=execution.fatal, detail=f"{action.tool}: {execution.error_message}"
             )
         else:
             state.consecutive_tool_errors = 0
-            if call.name == "submit_patch":
+            if action.tool == "submit_patch":
                 state.stop(TerminationReason.PATCH_SUBMITTED, "The model submitted a patch")
         return execution.to_result_block()
 

@@ -39,7 +39,8 @@ class StepRecord(_Record):
     usage: Usage
     attempts: int
     cost_usd: float | None
-    text: str
+    # The model's visible text for this step (AgentDecision.rationale).
+    rationale: str
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
 
 

@@ -460,3 +460,57 @@ def test_result_serializes_to_json(ctx: ToolContext) -> None:
     assert data["termination_reason"] == "patch_submitted"
     assert data["outcome"] == "not_evaluated"
     assert AgentResult.model_validate(data) == result
+
+
+# -- AgentDecision in the loop -------------------------------------------------------------
+
+
+def test_multiple_valid_calls_in_one_response_all_execute(ctx: ToolContext) -> None:
+    provider = replay(
+        step(
+            text("Explore and fix in one go."),
+            tool("list_files", "m1"),
+            tool("search_code", "m2", pattern="def add"),
+            tool("read_file", "m3", path="calculator.py"),
+            tool("apply_edit", "m4", **FIX),
+        ),
+        step(tool("submit_patch", "m5", summary="Fix")),
+    )
+    result = run(provider, ctx)
+    assert result.termination_reason is TerminationReason.PATCH_SUBMITTED
+    assert result.steps[0].rationale == "Explore and fix in one go."
+    assert [c.status for c in result.steps[0].tool_calls] == ["ok", "ok", "ok", "ok"]
+    assert result.metrics.valid_tool_calls == 5
+    returned = results_in(provider.requests[1])
+    assert [r.tool_call_id for r in returned] == ["m1", "m2", "m3", "m4"]
+    assert not any(r.is_error for r in returned)
+
+
+def test_mixed_response_runs_valid_calls_and_rejects_the_rest(ctx: ToolContext) -> None:
+    provider = replay(
+        step(
+            tool("list_files", "v1"),
+            tool("bash", "u1", cmd="cat /etc/passwd"),
+            tool("read_file", "x1", path=["not", "a", "string"]),
+            tool("apply_edit", "v2", **FIX),
+        ),
+        step(tool("submit_patch", summary="Fix")),
+    )
+    result = run(provider, ctx)
+    assert result.termination_reason is TerminationReason.PATCH_SUBMITTED
+    records = result.steps[0].tool_calls
+    assert [(r.call_id, r.status, r.error_code) for r in records] == [
+        ("v1", "ok", None),
+        ("u1", "invalid", "unknown_tool"),
+        ("x1", "invalid", "invalid_arguments"),
+        ("v2", "ok", None),
+    ]
+    assert records[1].arguments == {"cmd": "cat /etc/passwd"}
+    returned = results_in(provider.requests[1])
+    assert [(r.tool_call_id, r.is_error) for r in returned] == [
+        ("v1", False),
+        ("u1", True),
+        ("x1", True),
+        ("v2", False),
+    ]
+    assert "return a + b" in (ctx.workspace.root / "calculator.py").read_text()

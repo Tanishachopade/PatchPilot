@@ -16,8 +16,9 @@ Phase 3 has **not** started.
 - **Agent loop** (`agent/loop.py`, `AgentRunner`). One step = one LLM call. Each step:
   1. checks the wall clock, step, token and cost limits before calling the model;
   2. sends system prompt + conversation + the registry's tool specs through the provider-independent `LLMProvider`;
-  3. validates every tool call with the registry, executes the valid ones, and returns one tool result per call (errors included) to the model;
+  3. turns the response into one `AgentDecision` (see below), executes its valid actions, and returns one tool result per action (errors included) to the model;
   4. stops on `submit_patch` or on the first limit or error that fires.
+- **`AgentDecision`** (`agent/decision.py`): the structured decision for one model response, with a `rationale` (the model's visible text, capped at 2,000 characters, possibly empty) and an ordered list of `actions`. Several tool calls per response are supported. Each action is validated against its own tool's strict input schema through the registry and becomes either a `ToolAction` (typed, checked arguments, schema defaults filled in) or a `RejectedAction` (`unknown_tool` or `invalid_arguments`, with a message that never echoes argument values). Rejected actions are never executed, but each gets an error result so the model can correct itself. The model is strict (`extra="forbid"`) and immutable, and building it has no side effects. `ToolRegistry.bind` re-attaches validated arguments to their tool and refuses arguments validated for a different tool.
 - **Termination reasons** (D3): `patch_submitted`, `max_steps_reached` (step or tool-call limit), `max_retries_reached` (test-run limit), `execution_timeout`, `token_budget_exceeded` (token or cost limit), `tool_error`, `model_error` (provider error, exhausted retries, refusal), `invalid_output`. `outcome` is always `not_evaluated`: the loop never claims an issue is resolved.
 - **Limits** (`AgentLimits`, `configs/default.toml`): `max_steps`, `max_tool_calls`, `max_test_runs`, `max_wall_seconds`, `max_total_tokens`, optional `max_cost_usd` (fails closed: if any call's cost cannot be computed, the run stops rather than risk silently exceeding it), `max_consecutive_invalid_outputs`, `max_consecutive_tool_errors`, `max_identical_consecutive_calls`. The loop cannot run unboundedly: LLM calls are capped by `max_steps`, tool calls by `max_tool_calls`, time by the wall clock.
 - **Run record** (`agent/result.py`): `AgentResult` with run ID, provider, model, prompt version, termination reason and detail, metrics (steps, tool calls, valid/invalid calls, tool errors, test runs, reported tokens, calls without usage, cost or "unavailable", wall time), per-step trajectory, and the submission. Serialises to JSON (`--json-out`).
@@ -43,14 +44,14 @@ Phase 3 has **not** started.
 
 ## Files changed in Phase 2
 Created:
-- **Agent:** `src/patchpilot/agent/{__init__,loop,prompts,result}.py`
+- **Agent:** `src/patchpilot/agent/{__init__,decision,loop,prompts,result}.py`
 - **Tools:** `src/patchpilot/tools/{__init__,base,registry,list_files,read_file,search_code,run_tests,apply_edit,submit_patch}.py`
 - **Sandbox:** `src/patchpilot/sandbox/{__init__,paths,workspace,docker_runner}.py`
 - **Docker:** `docker/sandbox.Dockerfile`, `docker/sandbox-requirements.txt`
 - **Scripts:** `scripts/ensure_docker.sh`, `scripts/build_images.sh`
 - **Configs:** `configs/replay/agent_demo.json`
 - **Fixture (synthetic):** `tests/fixtures/sample_repo/{calculator.py,test_calculator.py,ISSUE.md}`
-- **Tests:** `tests/helpers.py`, `tests/unit/test_{paths,workspace,tools,registry,docker_runner,agent_loop,cli_agent}.py`, `tests/integration/{__init__,test_docker_sandbox}.py`
+- **Tests:** `tests/helpers.py`, `tests/unit/test_{paths,workspace,tools,registry,docker_runner,decision,agent_loop,cli_agent}.py`, `tests/integration/{__init__,test_docker_sandbox}.py`
 
 Modified: `src/patchpilot/config.py` (new limits, `SandboxConfig`), `src/patchpilot/cli.py` (`agent run`), `configs/default.toml`, `pyproject.toml` (fixture exclusions, `docker` marker), `tests/conftest.py` (fixture collection ignore, shared fixtures), `.github/workflows/ci.yml`, `README.md`, `PROJECT_STATUS.md`.
 Deleted: none. Phase 1 behaviour is unchanged (all 114 Phase 1 tests still pass unmodified).
@@ -58,26 +59,27 @@ Deleted: none. Phase 1 behaviour is unchanged (all 114 Phase 1 tests still pass 
 ## Tests executed (actual results, 2026-12-10)
 | Command | Result |
 |---|---|
-| `uv run pytest` | **282 passed, 0 failed, 0 skipped** (114 from Phase 1 + 168 new; includes the 7 real-Docker integration tests) |
+| `uv run pytest` (with `PATCHPILOT_REQUIRE_DOCKER=1`) | **295 passed, 0 failed, 0 skipped** (114 from Phase 1 + 181 new; includes the 7 real-Docker integration tests) |
 | `uv run ruff check` | All checks passed |
-| `uv run ruff format --check` | 56 files already formatted |
-| `uv run mypy` (strict, `src` + `tests`) | No issues in 53 source files |
+| `uv run ruff format --check` | 58 files already formatted |
+| `uv run mypy` (strict, `src` + `tests`) | No issues in 55 source files |
 | `uv run patchpilot llm smoke --script configs/replay/smoke.json` | Exit 0 |
 | `uv run patchpilot agent run … --script configs/replay/agent_demo.json` | Exit 0; 7 steps, 7 valid tool calls, 2 real Docker test runs (failed, then passed), `patch_submitted`, `outcome: not_evaluated`, cost `unavailable` (no price for the replay model) |
 | Clean copy of the files to be committed: build image, `uv sync --locked`, every CI step in order, `PATCHPILOT_REQUIRE_DOCKER=1` | All passed; fixture unchanged |
-| Mutation check: 11 bugs injected one at a time (step limit, cost fail-closed, submit stop, tool-call limit, test-run limit, `--network none`, read-only mount, symlink write check, symlink escape check, `..` check, registry allow-list), plus removal of the `.git` search exclusion | Each made at least one test fail; restored code passes |
+| Mutation check: 11 bugs injected one at a time (step limit, cost fail-closed, submit stop, tool-call limit, test-run limit, `--network none`, read-only mount, symlink write check, symlink escape check, `..` check, registry allow-list), plus removal of the `.git` search exclusion; after the `AgentDecision` refinement, 3 more (no tool-type check in `bind`, rejected actions treated as valid, only the first of several actions kept) | Each made at least one test fail; restored code passes |
 
 Tests per file:
 | File | Tests |
 |---|---|
 | `test_tools.py` | 64 |
 | `test_anthropic_provider.py` | 29 |
-| `test_agent_loop.py` | 28 |
+| `test_agent_loop.py` | 30 |
 | `test_docker_runner.py` | 24 |
 | `test_replay.py` | 23 |
 | `test_config.py` | 17 |
 | `test_paths.py` | 16 |
 | `test_registry.py` | 14 |
+| `test_decision.py` | 11 |
 | `test_llm_types.py` | 14 |
 | `test_workspace.py` | 10 |
 | `test_pricing_and_factory.py` | 10 |
@@ -90,7 +92,7 @@ Tests per file:
 **The GitHub Actions workflow has never run on GitHub** (push blocked). It was validated locally only.
 
 ## Implementation decisions and deviations from the Phase 0 design (for review)
-- **No single `AgentDecision` union model.** The design described one Pydantic `AgentDecision` (rationale + one action) per step. The implementation instead validates each native tool call against that tool's own Pydantic input model in the registry. Reason: the Anthropic API can return several tool calls in one response and requires a result for every one, so a one-action-per-step model would have to reject valid responses. Validation strength is the same (strict per-tool schemas, unknown tools rejected); the model's text is recorded per step as the rationale. **Reviewer may ask to change this.**
+- **`AgentDecision` holds a list of actions, not one.** The design described one rationale and one action per step. After review, the owner asked for a top-level `AgentDecision` with a rationale and a **list** of actions, because the Anthropic API can return several tool calls in one response and requires a result for each. Implemented as requested; each action is validated against its own tool's strict schema rather than a single discriminated union, which gives the same strictness and keeps the six tools' schemas the single source of truth.
 - **Workspace mounted read-only in test containers** (design §9.3 item 5 planned to *evaluate* this in Phase 3). Doing it now is stricter: test code cannot plant symlinks or files in the workspace, which also narrows the path TOCTOU risk. Bytecode and pytest cache writes are disabled to make this work.
 - **`DockerTestRunner` instead of a general `DockerExecutor`.** It can run only pytest, which is narrower than the design's executor. The test command is fixed in code for now; per-task test commands arrive with the task schema in Phase 4.
 - **`search_code` uses `--regexp PATTERN`** instead of `--` before the pattern; both stop a pattern being read as an option.
