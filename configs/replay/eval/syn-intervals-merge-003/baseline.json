@@ -1,0 +1,15 @@
+{
+  "name": "syn-intervals-merge-003-baseline",
+  "description": "SCRIPTED replay, written by hand for the PatchPilot evaluation pipeline tests. It is not model output and its results say nothing about model capability. Correct single-pass fix (expected: resolved).",
+  "steps": [
+    {
+      "kind": "response",
+      "content": [
+        {
+          "type": "text",
+          "text": "```json\n{\n  \"summary\": \"Treat touching intervals as overlapping.\",\n  \"edits\": [\n    {\n      \"path\": \"intervals.py\",\n      \"old_text\": \"start < result[-1][1]\",\n      \"new_text\": \"start <= result[-1][1]\"\n    }\n  ]\n}\n```"
+        }
+      ]
+    }
+  ]
+}

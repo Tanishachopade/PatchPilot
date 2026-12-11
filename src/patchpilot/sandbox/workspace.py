@@ -175,6 +175,11 @@ class Workspace:
             return False, str(exc)
         return True, ""
 
+    def apply_patch(self, patch: str) -> None:
+        """Apply `patch` to this copy (used by the evaluator on a fresh copy).
+        Raises WorkspaceError if it does not apply cleanly."""
+        self._git("apply", "--whitespace=nowarn", "-", stdin=patch.encode("utf-8"))
+
     def cleanup(self) -> None:
         shutil.rmtree(self._private_parent, ignore_errors=False)
 

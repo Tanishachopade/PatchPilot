@@ -1,0 +1,12 @@
+diff --git a/settings/values.py b/settings/values.py
+index 94ffcb3496bb9538f7e52b01dd12a24b9118fdf0..7c467c7d269aaf66a952a9ad45fd81bb36692c45 100644
+--- a/settings/values.py
++++ b/settings/values.py
+@@ -10,6 +10,7 @@ def parse_bool(value: str) -> bool:
+     Accepts 1/0, true/false, yes/no and on/off, in any case; surrounding
+     whitespace is ignored. Raises ValueError for anything else.
+     """
++    value = value.strip().lower()
+     if value in _TRUE:
+         return True
+     if value in _FALSE:

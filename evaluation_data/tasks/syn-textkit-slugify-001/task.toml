@@ -1,0 +1,30 @@
+schema_version = 1
+id = "syn-textkit-slugify-001"
+title = "slugify keeps repeated and trailing separators"
+split = "dev"
+license = "Original synthetic content written for the PatchPilot repository; it is covered by the same terms as the rest of the repository (no LICENSE file has been added yet)."
+
+[provenance]
+# SYNTHETIC: not a real issue from any project.
+kind = "synthetic"
+author = "PatchPilot project (written with AI assistance for this benchmark)"
+created = 2026-12-11
+method = "Hand-written module with an injected bug: the regex replaces each non-alphanumeric character instead of each run, and separators at the ends are not stripped."
+
+[tests]
+public = [
+    "tests/test_slug.py",
+]
+fail_to_pass = [
+    "tests/test_hidden_slug.py::test_collapses_runs",
+    "tests/test_hidden_slug.py::test_strips_edges",
+    "tests/test_hidden_slug.py::test_custom_separator_collapses",
+]
+pass_to_pass = [
+    "tests/test_hidden_slug.py::test_plain_word",
+    "tests/test_hidden_slug.py::test_empty",
+    "tests/test_slug.py::test_custom_separator",
+]
+
+[expected]
+behavior = "slugify collapses every run of non-alphanumeric characters into one separator and strips separators from both ends, for any separator."

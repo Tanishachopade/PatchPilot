@@ -1,0 +1,29 @@
+schema_version = 1
+id = "syn-intervals-merge-003"
+title = "merge does not join touching intervals"
+split = "dev"
+license = "Original synthetic content written for the PatchPilot repository; it is covered by the same terms as the rest of the repository (no LICENSE file has been added yet)."
+
+[provenance]
+# SYNTHETIC: not a real issue from any project.
+kind = "synthetic"
+author = "PatchPilot project (written with AI assistance for this benchmark)"
+created = 2026-12-11
+method = "Hand-written module with an injected comparison bug: '<' instead of '<=' when deciding whether intervals overlap."
+
+[tests]
+public = [
+    "test_intervals.py",
+]
+fail_to_pass = [
+    "test_hidden_intervals.py::test_touching_intervals_merge",
+    "test_hidden_intervals.py::test_chain_of_touching",
+]
+pass_to_pass = [
+    "test_hidden_intervals.py::test_empty",
+    "test_hidden_intervals.py::test_nested",
+    "test_intervals.py::test_disjoint",
+]
+
+[expected]
+behavior = "merge joins intervals that overlap or touch (end of one equals start of the next) and returns sorted tuples."

@@ -1,0 +1,28 @@
+schema_version = 1
+id = "syn-textkit-truncate-002"
+title = "truncate returns text longer than the requested width"
+split = "heldout"
+license = "Original synthetic content written for the PatchPilot repository; it is covered by the same terms as the rest of the repository (no LICENSE file has been added yet)."
+
+[provenance]
+# SYNTHETIC: not a real issue from any project.
+kind = "synthetic"
+author = "PatchPilot project (written with AI assistance for this benchmark)"
+created = 2026-12-11
+method = "Hand-written module with an injected off-by-length bug: the ellipsis is appended after cutting to the full width."
+
+[tests]
+public = [
+    "tests/test_trunc.py",
+]
+fail_to_pass = [
+    "tests/test_hidden_trunc.py::test_result_fits_width",
+    "tests/test_hidden_trunc.py::test_custom_ellipsis",
+]
+pass_to_pass = [
+    "tests/test_hidden_trunc.py::test_exact_width_unchanged",
+    "tests/test_trunc.py::test_short_text_unchanged",
+]
+
+[expected]
+behavior = "truncate never returns more than width characters; cut text ends with the ellipsis; text that fits is returned unchanged."

@@ -514,3 +514,31 @@ def test_mixed_response_runs_valid_calls_and_rejects_the_rest(ctx: ToolContext) 
         ("v2", False),
     ]
     assert "return a + b" in (ctx.workspace.root / "calculator.py").read_text()
+
+
+# -- Phase 4: measured LLM latency and configurable prompt (for evaluation) ------------
+
+
+def test_llm_latency_is_measured_per_step(ctx: ToolContext) -> None:
+    clock = FakeClock()
+    inner = replay(step(tool("list_files")), step(tool("read_file", path="calculator.py")))
+    result = run(SlowProvider(inner, clock, 2.5), ctx, clock=clock, max_steps=2)
+    assert [s.latency_s for s in result.steps] == [2.5, 2.5]
+
+
+def test_custom_system_prompt_and_version(ctx: ToolContext) -> None:
+    provider = replay(step(tool("list_files")))
+    agent = AgentRunner(provider, build_registry(), AgentLimits(max_steps=1),
+                        system_prompt="ALT PROMPT", prompt_version="file:abc")  # fmt: skip
+    result = agent.run(TASK, ctx)
+    assert provider.requests[0].system == "ALT PROMPT"
+    assert result.prompt_version == "file:abc"
+
+
+def test_disabled_tools_are_not_offered_and_calls_to_them_are_invalid(ctx: ToolContext) -> None:
+    provider = replay(step(tool("search_code", pattern="add")), step(tool("list_files")))
+    registry = build_registry({"list_files", "read_file", "apply_edit", "submit_patch"})
+    result = run(provider, ctx, registry=registry, max_steps=2)
+    assert "search_code" not in {t.name for t in provider.requests[0].tools}
+    assert result.metrics.invalid_tool_calls == 1
+    assert result.steps[0].tool_calls[0].status == "invalid"

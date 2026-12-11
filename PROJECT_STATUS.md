@@ -1,19 +1,91 @@
 # PatchPilot — Project Status
 
 ## Current phase
-**Phase 3: Sandbox hardening, patch validation and human approval.** Implementation complete; **awaiting review and explicit approval.**
-Phase 4 has **not** started.
+**Phase 4: Evaluation and benchmarking.** Implementation complete; **awaiting review and explicit approval.**
+Phase 5 has **not** started. Phase 4 is committed locally and **not pushed** (as instructed).
 
 ## Approval status
 | Phase | Status |
 |---|---|
 | 0 Inspection & design | Approved (decisions D1–D8, see `docs/design/phase0-technical-design.md` §8) |
 | 1 Foundation | Approved |
-| 2 Agent and tools | Approved (pushed; CI green on GitHub at `ee48723`) |
-| 3 Sandbox and approval | Submitted for review, not yet approved |
-| 4–6 | Not started |
+| 2 Agent and tools | Approved |
+| 3 Sandbox and approval | Approved (pushed at `14d3c89`, including the WSL file-mode fix) |
+| 4 Evaluation | Submitted for review, not yet approved |
+| 5–6 | Not started |
 
-## Implemented functionality (Phase 3)
+## Implemented functionality (Phase 4)
+Full methodology, trust boundaries, metric definitions and limits: **`docs/evaluation.md`**.
+
+- **Benchmark task format** (`evaluation/task.py`). A task is a directory: `task.toml` (strict Pydantic schema), `issue.md`, `repo/` (what the systems see), `hidden_tests/` (evaluator only), optional `reference.patch`. Provenance is a tagged union: `synthetic` (author, date, how the bug was made) or `historical` (repository URL, 40-hex pre-fix commit, issue URL, fix commit URL, SPDX license and URL, verifier and date — all required). `split` is `dev` or `heldout`. Static validation reports every problem at once, including a hidden test that also exists in `repo/`, unsafe or symlinked hidden files, tests whose file does not exist, no `fail_to_pass` test from a hidden file, and a reference patch that fails the Phase 3 patch policy.
+- **Dataset** (`evaluation_data/`): **5 synthetic tasks** (3 dev, 2 held-out), each labelled synthetic in `task.toml` and `evaluation_data/README.md`. No historical tasks yet. All 5 pass `eval validate --verify` with real Docker: every `fail_to_pass` test fails on the snapshot, every `pass_to_pass` test passes, the reference fix passes all of them.
+- **Single-pass baseline** (`evaluation/baseline.py`). One LLM call, no tools offered, no test feedback. PatchPilot (not the model) builds the context deterministically: the file tree, then whole files ranked by issue identifiers, within a character budget. The answer must be JSON edits in the `apply_edit` format; they go through the real `apply_edit` and `submit_patch` tools, so both systems share the same path checks and patch policy.
+- **Grader** (`evaluation/grader.py`). After the system finishes, on a **new** copy of the snapshot: validate the patch (Phase 3 policy) → refuse patches touching `conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml`, `sitecustomize.py`, `usercustomize.py` → `git apply` → restore every listed test file to its snapshot content → write the hidden tests → run exactly the listed node IDs in the hardened Docker sandbox. Verdicts come from per-test JUnit outcomes; a test missing from the report is "missing" (not passed); a timeout is never resolved. **Resolved** = tests ran, no timeout, every `fail_to_pass` and `pass_to_pass` test passed.
+- **Metrics** (`evaluation/metrics.py`): resolution, hidden-test pass count, regression, patch submitted/valid, steps, tool calls (valid/invalid), test runs, tokens, cost, system and grading wall time, mean measured LLM latency, termination reason, failure categories. Unavailable values are `None`/NULL, never 0; tokens are unavailable unless **every** call reported usage; tool metrics are "not applicable" for the baseline. Aggregation per (variant, system): counts (completed / errored / incomplete), rates with numerator and denominator, per-repeat resolution mean and sample SD, mean/SD/n for each metric, termination and failure counts, per-task resolution.
+- **Failure taxonomy** (`evaluation/failures.py`): 13 categories with a fixed precedence; several observations per run; deterministic rules from mechanical evidence only; `incorrect_problem_understanding` is human-only (`eval label`, stored with `source = human`).
+- **Result storage** (`evaluation/store.py`, stdlib `sqlite3`): append-only. Each experiment gets a random ID and stores its full config (+ resolved PatchPilot config) and SHA-256, a dataset digest, task IDs, PatchPilot version and git commit. A run row is inserted as `running` before the run and finished once in a transaction; an interrupted run stays `running` and is reported as incomplete; `UNIQUE(experiment, task, system, variant, repeat)`; a schema version check.
+- **Experiment runner and ablations** (`evaluation/experiment.py`): tasks × variants × systems × repeats in a deterministic order. Each variant changes at most one factor (validated): `disabled_tools` (only `list_files`/`read_file`/`search_code`), `max_test_runs` (0 removes `run_tests`), `model`, `prompt_file`. Held-out tasks are refused unless `allow_heldout = true`. Each run checks the task snapshot is byte-for-byte unchanged afterwards (error otherwise). Infrastructure exceptions become `error` rows and the experiment continues; environment failures are stored as errors, not as system failures.
+- **CLI** (`eval_cli.py`): `patchpilot eval validate [--verify]`, `eval run CONFIG [--db]`, `eval list`, `eval report [ID] [--json]`, `eval label RUN_ID --category --evidence`.
+- **Configs**: `configs/eval/replay-smoke.toml` (dev tasks, both systems, 2 repeats), `configs/eval/ablation-replay.toml` (search and test-feedback variants), `configs/eval/anthropic-dev.toml` + `anthropic.toml` (real model; **not run**). Hand-written replay scripts in `configs/replay/eval/` (labelled as scripted in each file).
+- **Small, backward-compatible hooks in Phase 1–3 code**: `DockerTestRunner` reports per-test outcomes (`test_outcomes`, not passed to the model) and accepts allow-listed pytest options (only `--continue-on-collection-errors`, used by the grader); duplicate JUnit entries keep the worse outcome; `StepRecord.latency_s` (measured); `AgentRunner(system_prompt=, prompt_version=)`; `Workspace.apply_patch`.
+- **CI**: new steps `eval validate --verify`, the replay evaluation and report with real Docker grading, and a check that `evaluation_data/` and fixtures are unchanged.
+
+## Files changed in Phase 4
+Created:
+- `src/patchpilot/evaluation/{__init__,task,baseline,grader,failures,metrics,store,experiment}.py`, `src/patchpilot/eval_cli.py`
+- `evaluation_data/README.md`, `evaluation_data/tasks/<5 tasks>/` (task.toml, issue.md, repo/, hidden_tests/, reference.patch)
+- `configs/eval/{replay-smoke,ablation-replay,anthropic-dev,anthropic}.toml`, `configs/replay/eval/<3 dev tasks>/{agent,baseline}.json`
+- `tests/eval_helpers.py`, `tests/unit/test_eval_{task,grader,baseline,failures_metrics,experiment,cli}.py`, `tests/integration/test_eval_docker.py`
+- `docs/evaluation.md`
+
+Modified:
+- `src/patchpilot/sandbox/docker_runner.py` (per-test outcomes, pytest option allow-list), `src/patchpilot/sandbox/workspace.py` (`apply_patch`), `src/patchpilot/agent/loop.py` and `agent/result.py` (latency, configurable prompt), `src/patchpilot/cli.py` (`eval` sub-command)
+- `tests/unit/test_docker_runner.py`, `tests/unit/test_workspace.py`, `tests/unit/test_agent_loop.py` (tests **added only**: +68, +35, +28 lines, 0 removed)
+- `.github/workflows/ci.yml`, `.gitignore` (`results/`), `pyproject.toml` (Ruff excludes `evaluation_data`), `README.md`, `PROJECT_STATUS.md`
+
+Deleted: none. The six-tool interface and every tool schema are unchanged.
+
+## Tests executed (actual results, 2026-12-11)
+| Command | Result |
+|---|---|
+| `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` | **598 passed, 0 failed, 0 skipped** (416 before Phase 4 + 182 new; 15 real-Docker integration tests) |
+| `uv run ruff check` | All checks passed |
+| `uv run ruff format --check` | 85 files already formatted |
+| `uv run mypy` (strict, `src` + `tests`) | No issues in 80 source files |
+| `uv run patchpilot eval validate --verify` (real Docker) | 5 of 5 tasks verified |
+| `uv run patchpilot eval run configs/eval/replay-smoke.toml` + `eval report` (real Docker grading) | 12 of 12 runs completed; agent 4/6 resolved, baseline 2/6 — **scripted, not a measurement** (see `docs/evaluation.md` §9) |
+| `uv run patchpilot eval run configs/eval/ablation-replay.toml` | 6 of 6 runs completed; the no-search and test-runs-0 variants each record exactly one invalid call to the removed tool |
+| Agent demo and `scripts/demo_review.sh` (Phase 2–3) | Still pass |
+| `git status` of `evaluation_data/` and `tests/fixtures/` after all runs | Unchanged |
+| Mutation check: 13 protections disabled one at a time (protected-path check, test-file restore, hidden-test injection, missing-test default, timeout rule, hidden-in-repo check, snapshot-unchanged check, held-out refusal, `run_tests` removal, one-factor rule, finish-only-running-runs, unavailable-token rule, pytest option allow-list) | Every one made at least one test fail |
+
+Tests per new file: `test_eval_experiment.py` 40, `test_eval_task.py` 37, `test_eval_failures_metrics.py` 33, `test_eval_grader.py` 26, `test_eval_baseline.py` 20, `test_eval_cli.py` 7, `integration/test_eval_docker.py` 3; added to existing files: `test_docker_runner.py` +9, `test_workspace.py` +4, `test_agent_loop.py` +3.
+
+Bugs found by the new tests and fixed:
+- `build_context` returned an empty context for a relative repository path (the safe file reader needs an absolute root).
+- A baseline whose edits could not be applied was classified "no patch produced" instead of the more specific "patch validation failure" (precedence order fixed).
+
+## Implementation decisions and deviations (for review)
+- **Grading runs in the same Docker sandbox as the agent's tests**, with one allow-listed extra pytest option. A stronger separation (a second container that runs pytest from a read-only copy of trusted test infrastructure) is possible but was not built; the residual risk is documented.
+- **The baseline gets PatchPilot-retrieved context**, not the model's own exploration; the heuristic is deterministic and documented as the main difference between the systems.
+- **Synthetic dataset only.** Sourcing historical issues needs web access to verify provenance and licenses, which this environment does not have for arbitrary sites; I did not invent any. The schema and validation for historical tasks are implemented and tested.
+- **`eval label` adds, never replaces**, automatic observations.
+- **Experiment runs are sequential.**
+- **No license file.** Synthetic task content is described as covered by the repository's terms, but the repository has no `LICENSE` yet — the owner should choose one.
+
+## Outstanding issues
+- **No real-model evaluation has been run** (no API key authorised); every result so far is from scripted replay runs and measures nothing about model capability.
+- The dataset is 5 tasks; the 30–40 task target is not met.
+- The Phase 4 CI steps have not run on GitHub (not pushed, as instructed).
+
+## Known limitations and risks (Phase 4)
+- Patched code runs in the same process as pytest during grading; a deliberately malicious patch could tamper with pytest or the JUnit report. Mitigations: protected config files, restored test files, hidden tests written last, Docker isolation, human approval before export.
+- `relevant_code_not_found` vs `incorrect_code_change` assumes the reference fix's files are the right place to fix the bug.
+- Grading judges only the listed tests; `expected.behavior` is for humans.
+- With 3 dev tasks, one task moves the resolution rate by 33 points; results must be reported with counts.
+- All Phase 3 limitations below still apply.
+
+## Phase 3 functionality (approved)
 The full security model, its tests and its limits are in **`docs/security.md`**.
 
 - **Docker hardening** (`sandbox/docker_runner.py`). Added to the Phase 2 flags: `--ipc private`, `--cgroupns private`, `--log-driver none` (output is streamed to PatchPilot, not stored by the daemon), `--ulimit core=0`, `--ulimit nofile=1024:1024`, and `noexec` on the `/tmp` tmpfs. Before the first run a preflight:
@@ -50,7 +122,7 @@ The full security model, its tests and its limits are in **`docs/security.md`**.
   - The copy's own git keeps `core.fileMode` on, so a genuine mode change after creation still appears in the diff and is refused by the patch validator.
 - **Regression tests** (`tests/unit/test_workspace.py`, 7 new): tracked 100644 file reported as 0777 (emulated with `core.fileMode=false` + chmod 0777, as DrvFS does); tracked 100755 executable (kept even when the disk says 0644); real mode changes after creation in both directions, detected and refused; untracked files (0777 + setuid → 0644; directory → 0755); non-git source (0777 → 0644, then a chmod is detected); a hostile `core.fsmonitor` in the source does not run and the source index is unchanged. Against the original Phase 3 code, 5 of the 7 fail; with the fix all pass. No existing test was changed.
 
-## Files changed in Phase 3
+### Phase 3: Files changed in Phase 3
 Created:
 - `src/patchpilot/sandbox/safe_fs.py`, `src/patchpilot/sandbox/patch.py`
 - `src/patchpilot/review/{__init__,store,gate}.py`
@@ -66,7 +138,7 @@ Modified:
 
 Deleted: none. No existing test was removed or weakened. The six-tool interface and every tool's input schema are unchanged.
 
-## Tests executed (actual results, 2026-12-11, rerun after the file-mode correction)
+### Phase 3: Tests executed (actual results, 2026-12-11, rerun after the file-mode correction)
 | Command | Result |
 |---|---|
 | `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` | **416 passed, 0 failed, 0 skipped** (295 from Phase 2 + 121 new, including 7 for the file-mode correction; includes 12 real-Docker integration tests) |
@@ -85,18 +157,18 @@ Real bugs found by the new tests and fixed in this phase:
 
 Tests per file: `test_tools.py` 68, `test_patch.py` 43, `test_docker_runner.py` 38, `test_review.py` 31, `test_agent_loop.py` 30, `test_anthropic_provider.py` 29, `test_replay.py` 23, `test_config.py` 17, `test_workspace.py` 23, `test_paths.py` 16, `test_registry.py` 14, `test_llm_types.py` 14, `integration/test_docker_sandbox.py` 12, `test_safe_fs.py` 11, `test_decision.py` 11, `test_pricing_and_factory.py` 10, `test_retry.py` 9, `test_domain_and_logging.py` 6, `test_cli.py` 6, `test_cli_agent.py` 5.
 
-## Implementation decisions and deviations from the Phase 0 design (for review)
+### Phase 3: Implementation decisions and deviations from the Phase 0 design (for review)
 - **Approval interface is the CLI for now.** The master prompt puts approval controls in the Streamlit dashboard (Phase 5). Phase 3 implements the gate itself in `review/gate.py` with a CLI front end; the dashboard will call the same functions.
 - **Approval records are JSON files, not SQLite.** Run storage in SQLite belongs to Phase 4. The run directory format is versioned (`format_version: 1`) so Phase 4 can import or replace it.
 - **Patch policy is stricter than git.** Deletions, renames and mode changes are refused because no PatchPilot tool can make them; seeing one means something other than the tools changed the workspace.
 - **Image pinned by ID at preflight** rather than by digest in config: locally built images have no registry digest.
 - **Seccomp: fail closed on the daemon's report** rather than shipping a custom profile; a custom profile would be more brittle across Docker versions.
 
-## Outstanding issues
+### Phase 3: Outstanding issues
 - **Never run with a real model.** The agent has only been driven by hand-written replay scripts; the Anthropic adapter has never made a real request (no key authorised).
 - **The Phase 3 CI step has not run on GitHub yet** (it runs on the next push).
 
-## Known limitations and security risks
+### Phase 3: Known limitations and security risks
 See `docs/security.md` §4 for the full list. In short:
 - the Docker daemon runs as root and socket access is root-equivalent; containers share the host kernel; no user namespaces, AppArmor or SELinux in this environment;
 - the seccomp profile is the daemon default and is not itself inspected;
@@ -142,9 +214,7 @@ See `docs/security.md` §4 for the full list. In short:
 Project setup (`src/` layout, uv, Ruff, strict mypy), Pydantic/TOML configuration with secrets only from `ANTHROPIC_API_KEY`, `TerminationReason`/`Outcome`, redacting logging, provider-independent LLM types, retry wrapper, deterministic replay provider, Anthropic adapter (unverified against the live API), pricing, CLI (`version`, `config show`, `llm smoke`), CI workflow.
 
 ## Next phase
-Phase 4, Evaluation framework (not started; needs explicit approval of Phase 3):
-- benchmark task schema and dataset validation, with recorded provenance and synthetic tasks clearly marked;
-- a small verified initial dataset from permissively licensed Python repositories (D7);
-- hidden-test evaluation in a fresh copy (so a patch cannot grade itself), regression checks, metrics, failure taxonomy;
-- baseline (single-pass) and agent runners, repeated runs, and SQLite result storage.
-Nothing from Phase 3 has to be fixed first.
+Phase 5, Observability and dashboard (not started; needs explicit approval of Phase 4):
+- OpenTelemetry spans for runs, steps, LLM calls, tool executions, test runs, grading and approval, exported over OTLP to a local Jaeger;
+- a Streamlit dashboard reading the Phase 4 SQLite store: totals, resolution rates with counts, unavailable vs zero, failure categories, per-run timeline and trajectory, diff review calling the Phase 3 approval gate.
+Before or alongside it, the dataset should grow and a first real-model dev run should be authorised.

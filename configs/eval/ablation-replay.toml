@@ -1,0 +1,30 @@
+# Ablation demonstration with replay scripts on one dev task. Each variant changes
+# exactly one factor relative to "base" (enforced when the config is loaded).
+# With a scripted "model" the outcomes only show that each factor is applied
+# (tools removed, test-run limits enforced); they are NOT ablation results.
+name = "ablation-replay"
+description = "Search and test-feedback ablations on one task with a replay script; plumbing demonstration only."
+dataset = "evaluation_data"
+tasks = ["syn-intervals-merge-003"]
+systems = ["baseline", "agent"]
+repeats = 1
+replay_dir = "configs/replay/eval"
+
+[[variants]]
+name = "base"
+
+[[variants]]
+name = "no-search"
+disabled_tools = ["search_code"]
+
+[[variants]]
+name = "test-runs-0"
+max_test_runs = 0
+
+[[variants]]
+name = "test-runs-1"
+max_test_runs = 1
+
+[[variants]]
+name = "test-runs-3"
+max_test_runs = 3

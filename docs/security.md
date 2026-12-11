@@ -1,6 +1,6 @@
 # PatchPilot security model
 
-This document describes what PatchPilot's sandbox and approval gate actually enforce, how each control is tested, and what they do **not** protect against. It reflects the code as of Phase 3. Nothing here claims the sandbox is perfectly secure.
+This document describes what PatchPilot's sandbox and approval gate actually enforce, how each control is tested, and what they do **not** protect against. It reflects the code as of Phase 4 (Phase 4 added evaluation, not new sandbox controls; its trust boundaries are in `docs/evaluation.md` §4). Nothing here claims the sandbox is perfectly secure.
 
 ## 1. Threat model
 
@@ -102,7 +102,7 @@ Mutation checks were used to confirm the security tests detect the bugs they tar
 - **No user-namespace remapping, AppArmor or SELinux** in the tested environment. Root inside a container would map to root on the host; the container user is non-root and cannot gain privileges, but this is one layer, not several.
 - **Seccomp profile not inspected.** PatchPilot refuses a daemon with seccomp disabled, but trusts that the daemon's default profile is the standard one.
 - **Disk use is not capped** for the output directory (the workspace is read-only in the container and `/tmp` is 64 MB). Container output captured by PatchPilot is capped.
-- **Test results can be faked by repository code.** A `conftest.py` can rewrite pytest outcomes. Phase 3 reports what pytest says; trustworthy grading with hidden tests in a fresh copy is Phase 4.
+- **Test results can be faked by repository code.** A `conftest.py` can rewrite pytest outcomes. The agent's own `run_tests` reports what pytest says. Phase 4 grading reduces this (hidden tests in a fresh copy, protected config files, restored test files, per-test verdicts) but does not eliminate it: patched code still runs in the same process as pytest. See `docs/evaluation.md` §4.
 - **Approval records are not authenticated.** They are local files protected by file permissions. A local user with access to the run directory can forge a decision. The gate still re-validates the patch and refuses unsafe patches even with a forged approval, but it cannot prove *who* approved. Signed approvals are out of scope.
 - **The run directory can be raced by its owner.** Files are opened without following symlinks and checked as regular files, but the gate does not defend against a process running as the same user that rewrites files between checks; that user can already write any file PatchPilot can.
 - **Host tools read untrusted data.** git and ripgrep process the working copy on the host (git hooks, external diff and text conversion disabled; no global or system git config). A vulnerability in git or ripgrep is outside PatchPilot's control.

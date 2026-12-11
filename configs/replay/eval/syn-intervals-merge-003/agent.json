@@ -1,0 +1,84 @@
+{
+  "name": "syn-intervals-merge-003-agent",
+  "description": "SCRIPTED replay, written by hand for the PatchPilot evaluation pipeline tests. It is not model output and its results say nothing about model capability. Correct fix. Has no expect checks so the ablation demo can reuse it with tools disabled.",
+  "steps": [
+    {
+      "kind": "response",
+      "content": [
+        {
+          "type": "tool_call",
+          "id": "b1",
+          "name": "list_files",
+          "arguments": {
+            "path": "."
+          }
+        }
+      ]
+    },
+    {
+      "kind": "response",
+      "content": [
+        {
+          "type": "tool_call",
+          "id": "b2",
+          "name": "search_code",
+          "arguments": {
+            "pattern": "def merge"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "response",
+      "content": [
+        {
+          "type": "tool_call",
+          "id": "b3",
+          "name": "read_file",
+          "arguments": {
+            "path": "intervals.py"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "response",
+      "content": [
+        {
+          "type": "tool_call",
+          "id": "b4",
+          "name": "apply_edit",
+          "arguments": {
+            "path": "intervals.py",
+            "old_text": "start < result[-1][1]",
+            "new_text": "start <= result[-1][1]"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "response",
+      "content": [
+        {
+          "type": "tool_call",
+          "id": "b5",
+          "name": "run_tests",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "kind": "response",
+      "content": [
+        {
+          "type": "tool_call",
+          "id": "b6",
+          "name": "submit_patch",
+          "arguments": {
+            "summary": "Touching intervals (end == next start) are now merged."
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+schema_version = 1
+id = "syn-settings-parse-bool-004"
+title = "parse_bool rejects mixed case and whitespace"
+split = "dev"
+license = "Original synthetic content written for the PatchPilot repository; it is covered by the same terms as the rest of the repository (no LICENSE file has been added yet)."
+
+[provenance]
+# SYNTHETIC: not a real issue from any project.
+kind = "synthetic"
+author = "PatchPilot project (written with AI assistance for this benchmark)"
+created = 2026-12-11
+method = "Hand-written module with an injected bug: the value is not normalised (strip + lower) before the lookup."
+
+[tests]
+public = [
+    "tests/test_values.py",
+]
+fail_to_pass = [
+    "tests/test_hidden_values.py::test_mixed_case",
+    "tests/test_hidden_values.py::test_whitespace",
+]
+pass_to_pass = [
+    "tests/test_hidden_values.py::test_invalid_still_raises",
+    "tests/test_values.py::test_parse_int",
+]
+
+[expected]
+behavior = "parse_bool accepts 1/0, true/false, yes/no, on/off in any case with surrounding whitespace, and still raises ValueError for anything else."

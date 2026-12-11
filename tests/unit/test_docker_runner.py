@@ -343,3 +343,71 @@ def test_unexpected_image_id_is_refused(tmp_path: Path, output: str) -> None:
     with pytest.raises(dr.TestRunnerError, match="not available"):
         _runner(fake).run(tmp_path, [])
     assert all(c[0][1] != "run" for c in fake.calls)
+
+
+# -- Phase 4: per-test outcomes and the grading option allow-list ---------------------
+
+JUNIT_MIXED = b"""<?xml version="1.0" encoding="utf-8"?>
+<testsuites><testsuite name="pytest" errors="1" failures="1" skipped="1" tests="5">
+<testcase classname="tests.test_x" name="test_ok"/>
+<testcase classname="tests.test_x" name="test_bad"><failure message="boom">x</failure></testcase>
+<testcase classname="tests.test_x.TestK" name="test_p[1]"><skipped message="s"/></testcase>
+<testcase classname="tests.test_x" name="test_err"><error message="e">x</error></testcase>
+<testcase classname="tests.test_x" name="test_bad"/>
+</testsuite></testsuites>"""
+
+
+def test_per_test_outcomes_are_reported(tmp_path: Path) -> None:
+    fake = FakeProcesses(run_result=_result(1), junit=JUNIT_MIXED)
+    result = _runner(fake).run(tmp_path, [])
+    assert result.test_outcomes == {
+        "tests.test_x::test_ok": "passed",
+        # Reported twice (failed, then passed): the worse outcome is kept.
+        "tests.test_x::test_bad": "failed",
+        "tests.test_x.TestK::test_p[1]": "skipped",
+        "tests.test_x::test_err": "error",
+    }
+    assert "more than once" in result.note
+
+
+def test_outcomes_are_not_passed_to_the_model(tmp_path: Path) -> None:
+    from patchpilot.sandbox.workspace import Workspace
+    from patchpilot.tools.registry import build_registry
+    from tests.helpers import make_context
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("x = 1\n")
+    ws = Workspace.create(tmp_path / "src")
+    try:
+        fake = FakeProcesses(run_result=_result(1), junit=JUNIT_MIXED)
+        ctx = make_context(ws)
+        ctx.test_runner = _runner(fake)
+        registry = build_registry({"run_tests"})
+        from patchpilot.tools.run_tests import RunTestsInput
+
+        execution = registry.execute(registry.bind("c", "run_tests", RunTestsInput()), ctx)
+        assert execution.output is not None
+        assert "test_outcomes" not in execution.output
+        assert "tests.test_x::test_ok" not in execution.to_result_block().content
+    finally:
+        ws.cleanup()
+
+
+def test_grading_option_is_inserted_before_targets(tmp_path: Path) -> None:
+    fake = FakeProcesses(run_result=_result(0), junit=JUNIT_FAIL)
+    runner = dr.DockerTestRunner(
+        SandboxConfig(), process_runner=fake, which=lambda _: "/usr/bin/docker",
+        pytest_options=["--continue-on-collection-errors"],
+    )  # fmt: skip
+    runner.run(tmp_path, ["test_x.py::test_a"])
+    argv = fake.run_argv()
+    assert argv[-2:] == ["--continue-on-collection-errors", "test_x.py::test_a"]
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["-p", "--rootdir=/", "-o", "--confcutdir=/", "--continue-on-collection-errors=1", "-x"],
+)
+def test_only_allow_listed_pytest_options(option: str) -> None:
+    with pytest.raises(ValueError, match="unsupported pytest option"):
+        dr.DockerTestRunner(SandboxConfig(), pytest_options=[option])

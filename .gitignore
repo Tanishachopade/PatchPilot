@@ -13,3 +13,6 @@ build/
 
 # Saved review runs (agent run --save-dir runs)
 runs/
+
+# Evaluation result databases (patchpilot eval run)
+results/

@@ -87,7 +87,13 @@ class AgentRunner:
         *,
         price_table: PriceTable | None = None,
         clock: Callable[[], float] = time.monotonic,
+        system_prompt: str = SYSTEM_PROMPT,
+        prompt_version: str = PROMPT_VERSION,
     ) -> None:
+        # system_prompt/prompt_version exist for prompt ablations; the version is
+        # recorded in every result so a run can always be traced to its prompt.
+        self._system_prompt = system_prompt
+        self._prompt_version = prompt_version
         self._provider = provider
         self._registry = registry
         self._limits = limits
@@ -106,14 +112,16 @@ class AgentRunner:
             self._check_budgets(state)
             if state.termination is not None:
                 break
-            request = LLMRequest(system=SYSTEM_PROMPT, messages=messages, tools=tool_specs)
+            request = LLMRequest(system=self._system_prompt, messages=messages, tools=tool_specs)
+            call_started = self._clock()
             try:
                 response = self._provider.complete(request)
             except LLMError as exc:
                 state.stop(TerminationReason.MODEL_ERROR, f"{exc.error_type}: {exc}")
                 break
+            latency = round(self._clock() - call_started, 6)
             decision = decide(response, self._registry)
-            step = self._record_response(state, response, decision)
+            step = self._record_response(state, response, decision, latency)
             messages.append(response.as_assistant_message())
 
             if response.stop_reason is StopReason.REFUSAL:
@@ -141,7 +149,7 @@ class AgentRunner:
             task_id=task.task_id,
             provider=self._provider.name,
             model=state.model,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=self._prompt_version,
             termination_reason=state.termination,
             termination_detail=state.detail,
             metrics=state.metrics,
@@ -184,7 +192,7 @@ class AgentRunner:
     # -- model responses ----------------------------------------------------------------
 
     def _record_response(
-        self, state: _RunState, response: LLMResponse, decision: AgentDecision
+        self, state: _RunState, response: LLMResponse, decision: AgentDecision, latency: float
     ) -> StepRecord:
         m = state.metrics
         m.steps += 1
@@ -208,6 +216,7 @@ class AgentRunner:
             usage=usage,
             attempts=response.attempts,
             cost_usd=cost,
+            latency_s=latency,
             rationale=decision.rationale,
         )
         state.steps.append(step)

@@ -1,0 +1,11 @@
+diff --git a/stats.py b/stats.py
+index c9d4ebaf75db4c34bb3ef4870b6cced752980a9d..6814faf35349102be9357a7294107e036a502d58 100644
+--- a/stats.py
++++ b/stats.py
+@@ -14,4 +14,6 @@ def median(values):
+         raise ValueError("median of empty data")
+     ordered = sorted(values)
+     middle = len(ordered) // 2
++    if len(ordered) % 2 == 0:
++        return (ordered[middle - 1] + ordered[middle]) / 2
+     return ordered[middle]

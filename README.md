@@ -2,7 +2,7 @@
 
 An evaluated and observable AI agent for resolving software issues. The agent works through a fixed set of controlled tools, uses test feedback, and waits for human approval before anything is exported.
 
-> **Status: Phase 3 (Sandbox hardening and human approval) complete; awaiting review.** The agent loop, the six tools, a hardened Docker test runner, patch validation and an approval-gated export work. Evaluation, tracing and the dashboard are **not implemented yet**. See [`PROJECT_STATUS.md`](PROJECT_STATUS.md) for exactly what works today, [`docs/security.md`](docs/security.md) for the security model and its limits, and [`docs/design/phase0-technical-design.md`](docs/design/phase0-technical-design.md) for the approved design.
+> **Status: Phase 4 (Evaluation and benchmarking) complete; awaiting review.** The agent loop, the six tools, a hardened Docker test runner, patch validation, an approval-gated export, and an evaluation framework (baseline vs agent, hidden-test grading, metrics, failure taxonomy, SQLite results, ablations) work. **No real-model evaluation has been run yet**, and tracing and the dashboard are not implemented. See [`PROJECT_STATUS.md`](PROJECT_STATUS.md) for exactly what works today, [`docs/evaluation.md`](docs/evaluation.md) for the evaluation method, [`docs/security.md`](docs/security.md) for the security model, and [`docs/design/phase0-technical-design.md`](docs/design/phase0-technical-design.md) for the approved design.
 
 ## Problem statement
 
@@ -14,6 +14,12 @@ Can an AI agent resolve real software issues using repository tools and test fee
 PatchPilot never pushes to GitHub or opens pull requests.
 
 ## What works today
+
+**Phase 4: evaluation** (details, trust boundaries and limits in [`docs/evaluation.md`](docs/evaluation.md))
+- **Benchmark tasks** with a validated schema: issue, snapshot, hidden tests kept outside the snapshot, a reference fix, and recorded provenance (synthetic or historical, never mixed up). The current dataset is **5 synthetic tasks** (3 dev, 2 held-out), each verified with real test runs.
+- **Two systems on equal inputs:** a single-pass baseline (one LLM call, PatchPilot-retrieved context, no tools or test feedback) and the iterative agent. Both produce patches through the same tools and patch policy.
+- **Hidden-test grading** after the run, on a fresh copy: the patch is validated, may not touch test configuration, listed test files are restored, hidden tests are added, and exactly the listed tests run in the Docker sandbox. Resolved means every fail-to-pass and pass-to-pass test passed.
+- **Metrics** (resolution, hidden-test pass, regression, patch and tool-call validity, steps, tool calls, tokens, cost, time, latency) with "unavailable" kept distinct from zero; **failure taxonomy** with automatic and human labels; **repeats and ablations** (one factor per variant); **append-only SQLite results** with configs, dataset digest and git commit.
 
 **Phase 3: sandbox hardening and human approval** (details and limits in [`docs/security.md`](docs/security.md))
 - **Hardened test container:** in addition to Phase 2's controls, a private IPC and cgroup namespace, no daemon logs, no core dumps, bounded open files, a `noexec` `/tmp`, the image run by its pinned ID, and a refusal to run if the daemon has seccomp disabled. Capability drop, no-new-privileges, CPU and process limits are now tested against real Docker.
@@ -43,7 +49,7 @@ PatchPilot never pushes to GitHub or opens pull requests.
 - **Retry wrapper:** bounded exponential backoff with full jitter, honouring `retry-after`, with every attempt counted.
 - **Cost estimation** from a price table with recorded sources. Unknown prices give "unavailable" instead of a guess.
 - **Logging** that redacts API-key-shaped strings.
-- **CLI:** `patchpilot version`, `patchpilot config show`, `patchpilot llm smoke`, (Phase 2) `patchpilot agent run`, and (Phase 3) `patchpilot review show|approve|reject|export`.
+- **CLI:** `patchpilot version`, `patchpilot config show`, `patchpilot llm smoke`, (Phase 2) `patchpilot agent run`, (Phase 3) `patchpilot review show|approve|reject|export`, and (Phase 4) `patchpilot eval validate|run|list|report|label`.
 
 ## Setup
 
@@ -95,6 +101,17 @@ uv run patchpilot review export runs/<RUN_ID> --out fix.patch
 ```
 `scripts/demo_review.sh` runs this whole flow, including the refusals, and is part of CI.
 
+Evaluate (scripted replay "model", real Docker grading; demonstrates the pipeline, **not** model capability):
+```bash
+uv run patchpilot eval validate --verify
+```
+```bash
+uv run patchpilot eval run configs/eval/replay-smoke.toml
+```
+```bash
+uv run patchpilot eval report
+```
+
 ## Development checks (same as CI)
 
 ```bash
@@ -114,13 +131,16 @@ The test suite blocks all outbound network connections and removes `ANTHROPIC_AP
 
 ## Technology stack
 
-Python 3.12, Pydantic, Typer, the Anthropic Python SDK, Docker, ripgrep, pytest, Ruff, mypy, uv, and GitHub Actions. OpenTelemetry/Jaeger, SQLite and Streamlit arrive in later phases, as set out in the design document.
+Python 3.12, Pydantic, Typer, the Anthropic Python SDK, Docker, ripgrep, pytest, SQLite (Python's built-in `sqlite3`), Ruff, mypy, uv, and GitHub Actions. OpenTelemetry/Jaeger and Streamlit arrive in Phase 5, as set out in the design document.
 
 ## Evaluation methodology, results and limitations
 
-- **Evaluation and results:** no evaluation has been run and no results exist yet. The methodology is defined in the design document and will be documented in `docs/evaluation.md` in Phase 4.
+- **Evaluation:** the methodology is in [`docs/evaluation.md`](docs/evaluation.md).
+- **Results:** **none measured yet.** Only scripted replay evaluations have run; they test the pipeline and say nothing about model capability. Measured results will go in `docs/results.md` (Phase 6).
 - **Limitations today:**
-  - the agent has only been driven by scripted replay responses, never by a real model;
+  - the agent and the baseline have only been driven by scripted replay responses, never by a real model;
+  - the benchmark has 5 synthetic tasks, far below the 30–40 target, and no historical tasks;
+  - during grading, patched code runs in the same process as pytest, so a deliberately malicious patch could tamper with the result (see `docs/evaluation.md` §4);
   - the Anthropic adapter is unverified against the live API;
   - approval records are local files, not signed: they record a decision but cannot prove who made it;
   - Docker isolation has known limits (root daemon, shared kernel, no user namespaces, uncapped output-directory disk use); see [`docs/security.md`](docs/security.md).

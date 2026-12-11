@@ -1,0 +1,15 @@
+{
+  "name": "syn-textkit-slugify-001-baseline",
+  "description": "SCRIPTED replay, written by hand for the PatchPilot evaluation pipeline tests. It is not model output and its results say nothing about model capability. Partial fix: strips the ends but does not collapse runs (expected: incorrect_code_change).",
+  "steps": [
+    {
+      "kind": "response",
+      "content": [
+        {
+          "type": "text",
+          "text": "```json\n{\n  \"summary\": \"Strip separators from both ends of the slug.\",\n  \"edits\": [\n    {\n      \"path\": \"textkit/slug.py\",\n      \"old_text\": \"_NON_ALNUM.sub(separator, lowered)\",\n      \"new_text\": \"_NON_ALNUM.sub(separator, lowered).strip(separator)\"\n    }\n  ]\n}\n```"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "syn-settings-parse-bool-004-baseline",
+  "description": "SCRIPTED replay, written by hand for the PatchPilot evaluation pipeline tests. It is not model output and its results say nothing about model capability. Answer without the required JSON (expected: invalid_model_output).",
+  "steps": [
+    {
+      "kind": "response",
+      "content": [
+        {
+          "type": "text",
+          "text": "The fix is to lower-case and strip the value before looking it up."
+        }
+      ]
+    }
+  ]
+}

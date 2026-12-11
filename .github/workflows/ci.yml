@@ -60,3 +60,14 @@ jobs:
 
       - name: Original fixture repository is unchanged
         run: git diff --exit-code -- tests/fixtures
+
+      - name: Benchmark tasks verified with real sandbox test runs
+        run: uv run patchpilot eval validate --verify
+
+      - name: Evaluation smoke run (replay provider, real Docker grading, no API key)
+        run: |
+          uv run patchpilot eval run configs/eval/replay-smoke.toml --db "$RUNNER_TEMP/eval.sqlite3"
+          uv run patchpilot eval report --db "$RUNNER_TEMP/eval.sqlite3"
+
+      - name: Benchmark data and fixtures are unchanged by the runs
+        run: git diff --exit-code -- evaluation_data tests/fixtures

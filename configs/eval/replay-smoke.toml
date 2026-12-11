@@ -1,0 +1,13 @@
+# Replay (scripted) evaluation of the three dev tasks: both systems, two repeats.
+# Runs offline with no API key; the test runs and grading are real (Docker).
+# The replay scripts are hand-written, so the results demonstrate the evaluation
+# pipeline (grading, metrics, failure classification); they are NOT measurements
+# of model capability. Run from the repository root:
+#   uv run patchpilot eval run configs/eval/replay-smoke.toml
+name = "replay-smoke"
+description = "Scripted replay over the dev split; pipeline demonstration, not a capability measurement."
+dataset = "evaluation_data"
+split = "dev"
+systems = ["baseline", "agent"]
+repeats = 2
+replay_dir = "configs/replay/eval"

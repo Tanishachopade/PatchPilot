@@ -39,6 +39,8 @@ class StepRecord(_Record):
     usage: Usage
     attempts: int
     cost_usd: float | None
+    # Wall-clock seconds for this LLM call, retries included (measured, never estimated).
+    latency_s: float | None = None
     # The model's visible text for this step (AgentDecision.rationale).
     rationale: str
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)

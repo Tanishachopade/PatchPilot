@@ -1,0 +1,13 @@
+diff --git a/intervals.py b/intervals.py
+index 40a05d6826a4517d1b9d2d5ee38769200fe3b54c..cccfc06706ef7de0f07256a7d883a3a7f1288efb 100644
+--- a/intervals.py
++++ b/intervals.py
+@@ -8,7 +8,7 @@ def merge(intervals):
+     """
+     result = []
+     for start, end in sorted(intervals):
+-        if result and start < result[-1][1]:
++        if result and start <= result[-1][1]:
+             result[-1][1] = max(result[-1][1], end)
+         else:
+             result.append([start, end])

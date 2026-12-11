@@ -1,0 +1,19 @@
+diff --git a/textkit/slug.py b/textkit/slug.py
+index d79258add97db09defe63f7b40bd04250c4bac27..a6572bb0f874988c43e7434fcfff0b32a5c58211 100644
+--- a/textkit/slug.py
++++ b/textkit/slug.py
+@@ -2,7 +2,7 @@
+ 
+ import re
+ 
+-_NON_ALNUM = re.compile(r"[^a-z0-9]")
++_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+ 
+ 
+ def slugify(text: str, separator: str = "-") -> str:
+@@ -11,4 +11,4 @@ def slugify(text: str, separator: str = "-") -> str:
+     Leading and trailing separators are removed.
+     """
+     lowered = text.strip().lower()
+-    return _NON_ALNUM.sub(separator, lowered)
++    return _NON_ALNUM.sub(separator, lowered).strip(separator)

@@ -10,6 +10,7 @@ Commands:
   patchpilot review approve RUN_DIR --fingerprint SHA256 --reviewer NAME [--note TEXT]
   patchpilot review reject RUN_DIR --fingerprint SHA256 --reviewer NAME --reason TEXT
   patchpilot review export RUN_DIR --out FILE
+  patchpilot eval validate|run|list|report|label ...   (see eval_cli.py)
 
 The smoke command drives the replay provider through the same factory-style
 wiring (retry wrapper, request/response types, cost estimation) that the agent
@@ -38,6 +39,7 @@ from patchpilot.config import (
     load_config,
 )
 from patchpilot.domain import TerminationReason
+from patchpilot.eval_cli import eval_app
 from patchpilot.llm.errors import LLMError
 from patchpilot.llm.factory import create_provider
 from patchpilot.llm.pricing import PriceTable, estimate_cost_usd, load_price_table
@@ -71,6 +73,7 @@ review_app = typer.Typer(
     no_args_is_help=True, help="Human review: approve or reject a saved run, export its patch."
 )
 app.add_typer(review_app, name="review")
+app.add_typer(eval_app, name="eval")
 
 ConfigOption = Annotated[
     Path | None, typer.Option("--config", "-c", help="TOML config file (default: built-ins).")

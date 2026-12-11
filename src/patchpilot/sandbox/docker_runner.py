@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, NonNegativeInt
 
@@ -57,6 +57,10 @@ CONTAINER_USER = "65534:65534"
 JUNIT_FILENAME = "junit.xml"
 MAX_OUTPUT_BYTES = 64 * 1024
 MAX_JUNIT_BYTES = 5 * 1024 * 1024
+MAX_TEST_OUTCOMES = 10_000
+# Extra pytest options trusted code may add. Grading uses this one so that a
+# collection error in one file does not stop every other test from running.
+ALLOWED_PYTEST_OPTIONS = frozenset({"--continue-on-collection-errors"})
 _KILL_TIMEOUT_S = 30.0
 # Environment for the docker CLI process itself (never forwarded into the container).
 _DOCKER_CLI_ENV_KEYS = (
@@ -90,6 +94,9 @@ class TestCounts(BaseModel):
     skipped: NonNegativeInt
 
 
+TestOutcome = Literal["passed", "failed", "error", "skipped"]
+
+
 class TestRunResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -101,6 +108,9 @@ class TestRunResult(BaseModel):
     output_tail: str
     output_truncated: bool
     note: str = ""
+    # Per-test outcome keyed "classname::name" as in the JUnit report (for the
+    # evaluator; the run_tests tool does not pass this to the model).
+    test_outcomes: dict[str, TestOutcome] = {}
 
 
 class TestRunnerError(Exception):
@@ -188,7 +198,14 @@ class DockerTestRunner:
         *,
         process_runner: ProcessRunner = run_capped,
         which: Callable[[str], str | None] = shutil.which,
+        pytest_options: Sequence[str] = (),
     ) -> None:
+        # pytest_options are chosen by trusted PatchPilot code (the evaluator), never
+        # by the model, and are limited to an explicit allow-list.
+        for option in pytest_options:
+            if option not in ALLOWED_PYTEST_OPTIONS:
+                raise ValueError(f"unsupported pytest option: {option!r}")
+        self._pytest_options = tuple(pytest_options)
         self._config = config
         self._run_process = process_runner
         self._which = which
@@ -234,6 +251,7 @@ class DockerTestRunner:
             "-q", "--tb=short", "-rfE", "--color=no",
             "-p", "no:cacheprovider",
             f"--junitxml={CONTAINER_OUTPUT}/{JUNIT_FILENAME}",
+            *self._pytest_options,
             *targets,
         ]  # fmt: skip
 
@@ -294,11 +312,13 @@ class DockerTestRunner:
             logger.warning("docker kill %s failed: %s", container_name, kill.output.strip())
 
     def _interpret(self, result: ProcessResult, junit: Path, duration: float) -> TestRunResult:
-        counts, failing, junit_note = read_junit(junit)
+        report = read_junit_report(junit)
+        counts, failing, junit_note = report.counts, report.failing, report.note
         common = {
             "exit_code": result.exit_code,
             "counts": counts,
             "failing_tests": failing,
+            "test_outcomes": report.outcomes,
             "duration_s": round(duration, 3),
             "output_tail": result.output,
             "output_truncated": result.truncated,
@@ -319,44 +339,78 @@ class DockerTestRunner:
         return TestRunResult(status=status, note=note, **common)
 
 
+class JunitReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    counts: TestCounts | None
+    failing: list[str]
+    note: str
+    outcomes: dict[str, TestOutcome] = {}
+
+
 def read_junit(path: Path) -> tuple[TestCounts | None, list[str], str]:
     """Parse pytest's JUnit XML. The file is untrusted: no symlinks, size-capped."""
+    report = read_junit_report(path)
+    return report.counts, report.failing, report.note
+
+
+def read_junit_report(path: Path) -> JunitReport:
+    """Like `read_junit`, plus the outcome of every test case (capped in number)."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-        return None, [], "No JUnit report was produced."
+        return JunitReport(counts=None, failing=[], note="No JUnit report was produced.")
     except OSError as exc:
-        return None, [], f"JUnit report could not be opened safely: {exc.strerror}"
+        note = f"JUnit report could not be opened safely: {exc.strerror}"
+        return JunitReport(counts=None, failing=[], note=note)
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JUNIT_BYTES:
-            return None, [], "JUnit report ignored (not a regular file or too large)."
+            note = "JUnit report ignored (not a regular file or too large)."
+            return JunitReport(counts=None, failing=[], note=note)
         data = handle.read()
     try:
         root = ET.fromstring(data)
     except ET.ParseError as exc:
-        return None, [], f"JUnit report could not be parsed: {exc}"
+        return JunitReport(counts=None, failing=[], note=f"JUnit report could not be parsed: {exc}")
     try:
         return _summarize_junit(root)
     except ValueError as exc:  # includes pydantic.ValidationError (e.g. negative counts)
-        return None, [], f"JUnit report has invalid values: {str(exc).splitlines()[0]}"
+        note = f"JUnit report has invalid values: {str(exc).splitlines()[0]}"
+        return JunitReport(counts=None, failing=[], note=note)
 
 
-def _summarize_junit(root: ET.Element) -> tuple[TestCounts, list[str], str]:
+def _summarize_junit(root: ET.Element) -> JunitReport:
     suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
     totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
     failing: list[str] = []
+    outcomes: dict[str, TestOutcome] = {}
+    duplicates = False
     for suite in suites:
         for key in totals:
             totals[key] += int(suite.get(key, "0") or 0)
         for case in suite.iter("testcase"):
+            label = f"{case.get('classname', '')}::{case.get('name', '')}"
             problem = case.find("failure")
+            outcome: TestOutcome = "failed"
             if problem is None:
                 problem = case.find("error")
+                outcome = "error"
             if problem is not None:
                 message = (problem.get("message") or "").splitlines()[:1]
-                label = f"{case.get('classname', '')}::{case.get('name', '')}"
                 failing.append(f"{label} - {message[0][:200]}" if message else label)
+            elif case.find("skipped") is not None:
+                outcome = "skipped"
+            else:
+                outcome = "passed"
+            if label in outcomes:
+                # A test reported twice (e.g. a teardown error after a pass): keep the
+                # worse result, so a later "passed" can never hide a failure.
+                duplicates = True
+                if outcomes[label] == "passed":
+                    outcomes[label] = outcome
+            elif len(outcomes) < MAX_TEST_OUTCOMES:
+                outcomes[label] = outcome
     counts = TestCounts(
         total=totals["tests"],
         passed=max(totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"], 0),
@@ -364,4 +418,5 @@ def _summarize_junit(root: ET.Element) -> tuple[TestCounts, list[str], str]:
         errors=totals["errors"],
         skipped=totals["skipped"],
     )
-    return counts, failing, ""
+    note = "Some tests were reported more than once." if duplicates else ""
+    return JunitReport(counts=counts, failing=failing, note=note, outcomes=outcomes)

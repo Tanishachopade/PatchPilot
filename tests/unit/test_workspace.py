@@ -314,3 +314,38 @@ def test_reading_source_modes_does_not_change_or_trust_the_source(source_repo: P
     ws.cleanup()
     assert not marker.exists()
     assert (repo / ".git" / "index").read_bytes() == index_before
+
+
+# -- Phase 4: applying a patch to a fresh copy (evaluator) ----------------------------
+
+
+def test_apply_patch_reproduces_the_change(source_repo: Path) -> None:
+    first = Workspace.create(source_repo)
+    second = Workspace.create(source_repo)
+    try:
+        target = first.root / "calculator.py"
+        target.write_text(target.read_text().replace("return a - b", "return a + b"))
+        patch = first.diff()
+        second.apply_patch(patch)
+        assert second.diff() == patch
+        assert "return a - b" in (source_repo / "calculator.py").read_text()  # original intact
+    finally:
+        first.cleanup()
+        second.cleanup()
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        "not a patch\n",
+        "diff --git a/calculator.py b/calculator.py\n--- a/calculator.py\n+++ b/calculator.py\n"
+        "@@ -1 +1 @@\n-this line does not exist\n+x\n",
+        "diff --git a/../escape.py b/../escape.py\nnew file mode 100644\n--- /dev/null\n"
+        "+++ b/../escape.py\n@@ -0,0 +1 @@\n+x = 1\n",
+    ],
+)
+def test_apply_patch_refuses_bad_patches(workspace: Workspace, patch: str) -> None:
+    with pytest.raises(WorkspaceError):
+        workspace.apply_patch(patch)
+    assert workspace.diff() == ""
+    assert not (workspace.root.parent / "escape.py").exists()

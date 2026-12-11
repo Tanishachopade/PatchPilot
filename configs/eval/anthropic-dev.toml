@@ -1,0 +1,18 @@
+# Real-model evaluation of the dev split (NOT run yet: it needs ANTHROPIC_API_KEY and
+# makes paid API calls). Compares the default model with a cheaper one; each variant
+# changes only the model. Run from the repository root:
+#   ANTHROPIC_API_KEY=... uv run patchpilot eval run configs/eval/anthropic-dev.toml
+name = "anthropic-dev"
+description = "Baseline vs agent on the dev split with a real model; model-strength ablation."
+dataset = "evaluation_data"
+split = "dev"
+systems = ["baseline", "agent"]
+repeats = 3
+patchpilot_config = "configs/eval/anthropic.toml"
+
+[[variants]]
+name = "base"
+
+[[variants]]
+name = "cheaper-model"
+model = "claude-haiku-5-5"
