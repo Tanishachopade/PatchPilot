@@ -40,6 +40,16 @@ The full security model, its tests and its limits are in **`docs/security.md`**.
   - Nothing is ever applied to the original repository, pushed, or opened as a pull request.
 - **CI**: new step `scripts/demo_review.sh`, the full CLI flow with real Docker: export refused before approval, approval with a wrong fingerprint refused, approval, export into the original repository refused, export succeeds with bytes identical to the submitted patch, second export to the same file refused, original repository unchanged.
 
+### Correction after review: file modes on WSL DrvFS (reported by the reviewer)
+- **Bug.** On WSL's DrvFS (`/mnt/<drive>`) every file reports mode 0777, although git tracks it as 100644. `Workspace.create()` copied files with `shutil.copytree()`, which preserved those bits, so the temporary baseline recorded `100755`. A later `chmod 755` then produced an empty diff, and `test_refuses_mode_change` failed on WSL.
+- **Fix** (`sandbox/workspace.py`). Modes in the working copy are now set deliberately, never copied from the source filesystem:
+  - a file tracked by the source's git index as `100755` gets 0755; every other file gets 0644, so a tracked `100644` file reported as 0777 stays 0644;
+  - **untracked files and non-git sources** get 0644: no file becomes executable because its filesystem says so (a deliberate choice; an untracked script loses its execute bit in the copy);
+  - directories get 0755; setuid/setgid/sticky and group/world write bits never survive; symlinks are untouched and never followed;
+  - the source index is read with `git ls-files --stage -z` with optional locks off (the source `.git/index` is never rewritten), the repository's fsmonitor and hooks disabled, and no system or global config. If the source is not a usable git work tree, all files get 0644.
+  - The copy's own git keeps `core.fileMode` on, so a genuine mode change after creation still appears in the diff and is refused by the patch validator.
+- **Regression tests** (`tests/unit/test_workspace.py`, 7 new): tracked 100644 file reported as 0777 (emulated with `core.fileMode=false` + chmod 0777, as DrvFS does); tracked 100755 executable (kept even when the disk says 0644); real mode changes after creation in both directions, detected and refused; untracked files (0777 + setuid → 0644; directory → 0755); non-git source (0777 → 0644, then a chmod is detected); a hostile `core.fsmonitor` in the source does not run and the source index is unchanged. Against the original Phase 3 code, 5 of the 7 fail; with the fix all pass. No existing test was changed.
+
 ## Files changed in Phase 3
 Created:
 - `src/patchpilot/sandbox/safe_fs.py`, `src/patchpilot/sandbox/patch.py`
@@ -56,10 +66,11 @@ Modified:
 
 Deleted: none. No existing test was removed or weakened. The six-tool interface and every tool's input schema are unchanged.
 
-## Tests executed (actual results, 2026-12-11)
+## Tests executed (actual results, 2026-12-11, rerun after the file-mode correction)
 | Command | Result |
 |---|---|
-| `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` | **409 passed, 0 failed, 0 skipped** (295 from Phase 2 + 114 new; includes 12 real-Docker integration tests) |
+| `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` | **416 passed, 0 failed, 0 skipped** (295 from Phase 2 + 121 new, including 7 for the file-mode correction; includes 12 real-Docker integration tests) |
+| `uv run pytest tests/unit/test_patch.py tests/unit/test_workspace.py` | 66 passed |
 | `uv run ruff check` | All checks passed |
 | `uv run ruff format --check` | All files already formatted |
 | `uv run mypy` (strict, `src` + `tests`) | No issues |
@@ -72,7 +83,7 @@ Real bugs found by the new tests and fixed in this phase:
 - A repository `.gitattributes` with `-diff` turned a text edit into a `GIT binary patch`.
 - (Found during inspection, before the tests:) CRLF corruption from reading git output as text, and edits to gitignored files missing from the patch.
 
-Tests per file: `test_tools.py` 68, `test_patch.py` 43, `test_docker_runner.py` 38, `test_review.py` 31, `test_agent_loop.py` 30, `test_anthropic_provider.py` 29, `test_replay.py` 23, `test_config.py` 17, `test_workspace.py` 16, `test_paths.py` 16, `test_registry.py` 14, `test_llm_types.py` 14, `integration/test_docker_sandbox.py` 12, `test_safe_fs.py` 11, `test_decision.py` 11, `test_pricing_and_factory.py` 10, `test_retry.py` 9, `test_domain_and_logging.py` 6, `test_cli.py` 6, `test_cli_agent.py` 5.
+Tests per file: `test_tools.py` 68, `test_patch.py` 43, `test_docker_runner.py` 38, `test_review.py` 31, `test_agent_loop.py` 30, `test_anthropic_provider.py` 29, `test_replay.py` 23, `test_config.py` 17, `test_workspace.py` 23, `test_paths.py` 16, `test_registry.py` 14, `test_llm_types.py` 14, `integration/test_docker_sandbox.py` 12, `test_safe_fs.py` 11, `test_decision.py` 11, `test_pricing_and_factory.py` 10, `test_retry.py` 9, `test_domain_and_logging.py` 6, `test_cli.py` 6, `test_cli_agent.py` 5.
 
 ## Implementation decisions and deviations from the Phase 0 design (for review)
 - **Approval interface is the CLI for now.** The master prompt puts approval controls in the Streamlit dashboard (Phase 5). Phase 3 implements the gate itself in `review/gate.py` with a CLI front end; the dashboard will call the same functions.
@@ -93,7 +104,8 @@ See `docs/security.md` §4 for the full list. In short:
 - repository code can fake its own pytest results (hidden-test grading is Phase 4);
 - approval records are not authenticated: a local user with access to the run directory can forge a decision (the gate still re-validates the patch and refuses unsafe patches);
 - a human can approve a harmful patch; the gate guarantees only that the exported bytes are exactly the approved bytes;
-- `safe_fs` is POSIX-only (Linux tested; macOS untested; native Windows unsupported, use WSL); Docker Desktop untested;
+- `safe_fs` is POSIX-only (Linux tested; macOS untested; native Windows unsupported, use WSL); Docker Desktop untested; the file-mode fix was tested by emulating DrvFS on Linux, not on a real `/mnt` drive;
+- untracked files and files in non-git sources lose any execute bit in the working copy (tests that run such scripts directly would fail);
 - prompt injection through issue text or repository files remains possible; tool restrictions and human review are the controls.
 
 ## Phase 2 functionality (approved; still accurate except where Phase 3 changed it)

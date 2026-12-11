@@ -8,10 +8,19 @@ the baseline gives an exact patch.
 Git is run with an isolated configuration (no system or global config, hooks
 disabled), so a user's or attacker's git settings cannot run commands during
 baseline creation or diffing.
+
+File modes in the copy are set deliberately, never copied from the source
+filesystem: some filesystems report misleading permission bits (WSL's DrvFS
+shows every file as 0777). A file tracked by git gets the mode git records for
+it (100755 -> 0755, otherwise 0644); every other file gets 0644, so no file
+becomes executable just because its filesystem says so. The baseline therefore
+records the source repository's real modes, and the copy's own git keeps
+detecting genuine mode changes (core.fileMode is left on).
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import stat
@@ -42,6 +51,9 @@ _DIFF_OPTIONS = (
     "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
 )  # fmt: skip
 _GIT_TIMEOUT_S = 60.0
+_TRACKED_EXECUTABLE = "100755"
+
+logger = logging.getLogger(__name__)
 
 
 class WorkspaceError(Exception):
@@ -89,7 +101,7 @@ class Workspace:
             # symlinks=True copies links as links. Following them could copy files
             # from outside the repository into the workspace.
             shutil.copytree(source, root, symlinks=True, ignore=_ignore_protected)
-            _make_world_readable(root)
+            _set_modes(root, _tracked_executables(source, private_parent))
             workspace = cls(root, private_parent)
             workspace._init_baseline()
         except (OSError, WorkspaceError):
@@ -186,17 +198,74 @@ def _check_file_types(source: Path) -> None:
                 )
 
 
-def _make_world_readable(root: Path) -> None:
-    """Let the container's unprivileged user read the copy (the 0700 parent still
-    keeps other local users out). Symlinks are left untouched."""
-    for directory, dirnames, filenames in os.walk(root):
-        for name in [*dirnames, *filenames]:
+def _tracked_executables(source: Path, home: Path) -> set[str] | None:
+    """Paths (relative to `source`) that the source's git index records as 100755.
+
+    Returns None if `source` is not inside a git work tree (or git refuses to
+    read it). Only reads the source repository: optional locks are disabled so
+    the index is never rewritten, the repository's fsmonitor and hooks are
+    switched off so its config cannot run commands, and no system or global
+    config is loaded.
+    """
+    argv = [
+        "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "core.quotepath=off", "ls-files", "--stage", "-z", "--", ".",
+    ]  # fmt: skip
+    env = {**_git_env(home), "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        completed = subprocess.run(
+            argv, cwd=source, env=env, capture_output=True, timeout=_GIT_TIMEOUT_S, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WorkspaceError(f"git ls-files failed to run: {exc}") from exc
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        logger.info("Source is not a usable git work tree; all files copied as 0644 (%s)",
+                    detail[-200:])  # fmt: skip
+        return None
+    executables: set[str] = set()
+    for record in completed.stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, _, raw_path = record.partition(b"\t")
+        mode = meta.split(b" ", 1)[0].decode("ascii", errors="replace")
+        if mode == _TRACKED_EXECUTABLE:
+            executables.add(os.fsdecode(raw_path))
+    return executables
+
+
+def _set_modes(root: Path, tracked_executables: set[str] | None) -> None:
+    """Give every copied file and directory a deliberate mode (see module docstring).
+
+    Directories get 0755 and files 0644, except files git tracks as 100755,
+    which get 0755. The container's unprivileged user can read everything; the
+    0700 parent still keeps other local users out. Setuid/setgid/sticky bits
+    and group/world write bits from the source never survive. Symlinks are left
+    untouched (their own mode is meaningless and they are never followed).
+    """
+    executables = tracked_executables or set()
+    dropped = 0
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames:
             path = Path(directory) / name
-            info = path.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                continue
-            extra = stat.S_IRGRP | stat.S_IROTH
-            if stat.S_ISDIR(info.st_mode):
-                extra |= stat.S_IXGRP | stat.S_IXOTH
-            path.chmod(stat.S_IMODE(info.st_mode) | extra)
+            if stat.S_ISDIR(path.lstat().st_mode):
+                path.chmod(0o755)
+        for name in filenames:
+            path = Path(directory) / name
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue  # symlinks: left as they are, never followed
+            relative = path.relative_to(root).as_posix()
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                mode = 0o755 if relative in executables else 0o644
+                if mode == 0o644 and info.st_mode & 0o111:
+                    dropped += 1
+                os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
     root.chmod(0o755)
+    if dropped:
+        logger.debug("Execute permission not carried over for %d untracked file(s)", dropped)

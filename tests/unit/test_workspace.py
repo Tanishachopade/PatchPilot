@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from patchpilot.sandbox.patch import PatchPolicyError, validate_patch
 from patchpilot.sandbox.workspace import Workspace, WorkspaceError
 
 
@@ -193,3 +195,122 @@ def test_patch_applies_detects_stale_patches(workspace: Workspace, source_repo: 
         assert not applies and detail
     finally:
         fresh.cleanup()
+
+
+# -- file modes: trust git's record, not the source filesystem (WSL DrvFS regression) --------
+
+
+def _src_git(repo: Path, *args: str) -> str:
+    env = {
+        "PATH": os.environ.get("PATH", ""), "HOME": str(repo.parent),
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "LC_ALL": "C",
+    }  # fmt: skip
+    argv = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args]
+    return subprocess.run(
+        argv, cwd=repo, env=env, check=True, capture_output=True, text=True
+    ).stdout
+
+
+def _drvfs_like_repo(source_repo: Path) -> Path:
+    """A git repository whose filesystem reports every file as 0777 (as DrvFS does)
+    while the git index records the real modes."""
+    (source_repo / "run.sh").write_text("#!/bin/sh\necho hi\n")
+    _src_git(source_repo, "init", "-q")
+    _src_git(source_repo, "config", "core.fileMode", "false")  # what git sets on DrvFS
+    _src_git(source_repo, "add", ".")
+    _src_git(source_repo, "update-index", "--chmod=+x", "run.sh")
+    _src_git(source_repo, "commit", "-q", "-m", "base")
+    for path in source_repo.rglob("*"):
+        if ".git" not in path.parts and path.is_file():
+            path.chmod(0o777)
+    return source_repo
+
+
+def _baseline_modes(ws: Workspace) -> dict[str, str]:
+    out = subprocess.run(
+        ["git", "ls-files", "-s"], cwd=ws.root, capture_output=True, text=True, check=True
+    ).stdout
+    return {line.split("\t")[1]: line.split()[0] for line in out.splitlines()}
+
+
+def test_tracked_644_file_reported_as_777_stays_644(source_repo: Path) -> None:
+    repo = _drvfs_like_repo(source_repo)
+    assert stat.S_IMODE((repo / "calculator.py").stat().st_mode) == 0o777
+    ws = Workspace.create(repo)
+    try:
+        assert stat.S_IMODE((ws.root / "calculator.py").stat().st_mode) == 0o644
+        assert _baseline_modes(ws)["calculator.py"] == "100644"
+        assert ws.diff() == ""
+    finally:
+        ws.cleanup()
+
+
+def test_tracked_executable_keeps_100755(source_repo: Path) -> None:
+    repo = _drvfs_like_repo(source_repo)
+    (repo / "run.sh").chmod(0o644)  # the filesystem may say anything; git's record wins
+    ws = Workspace.create(repo)
+    try:
+        assert stat.S_IMODE((ws.root / "run.sh").stat().st_mode) == 0o755
+        assert _baseline_modes(ws)["run.sh"] == "100755"
+        (ws.root / "run.sh").write_text("#!/bin/sh\necho bye\n")
+        patch = ws.diff()
+        assert "old mode" not in patch and "new mode" not in patch
+        assert validate_patch(patch).paths == ["run.sh"]
+    finally:
+        ws.cleanup()
+
+
+@pytest.mark.parametrize(("name", "new_mode"), [("calculator.py", 0o755), ("run.sh", 0o644)])
+def test_real_mode_change_after_creation_is_detected_and_refused(
+    source_repo: Path, name: str, new_mode: int
+) -> None:
+    ws = Workspace.create(_drvfs_like_repo(source_repo))
+    try:
+        (ws.root / name).chmod(new_mode)
+        patch = ws.diff()
+        assert "old mode" in patch and "new mode" in patch
+        with pytest.raises(PatchPolicyError, match="mode"):
+            validate_patch(patch)
+    finally:
+        ws.cleanup()
+
+
+def test_untracked_files_never_become_executable(source_repo: Path) -> None:
+    repo = _drvfs_like_repo(source_repo)
+    (repo / "untracked.sh").write_text("#!/bin/sh\n")
+    (repo / "untracked.sh").chmod(0o4777)  # executable, setuid and world-writable on disk
+    (repo / "sub").mkdir()
+    (repo / "sub").chmod(0o777)
+    ws = Workspace.create(repo)
+    try:
+        assert stat.S_IMODE((ws.root / "untracked.sh").stat().st_mode) == 0o644
+        assert stat.S_IMODE((ws.root / "sub").stat().st_mode) == 0o755
+        assert _baseline_modes(ws)["untracked.sh"] == "100644"
+    finally:
+        ws.cleanup()
+
+
+def test_non_git_source_gets_0644_files(source_repo: Path) -> None:
+    for path in source_repo.iterdir():
+        path.chmod(0o777)
+    ws = Workspace.create(source_repo)  # the fixture copy is not a git repository
+    try:
+        modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in ws.root.iterdir() if p.is_file()}
+        assert set(modes.values()) == {0o644}
+        assert set(_baseline_modes(ws).values()) == {"100644"}
+        (ws.root / "calculator.py").chmod(0o755)
+        with pytest.raises(PatchPolicyError, match="mode"):
+            validate_patch(ws.diff())
+    finally:
+        ws.cleanup()
+
+
+def test_reading_source_modes_does_not_change_or_trust_the_source(source_repo: Path) -> None:
+    repo = _drvfs_like_repo(source_repo)
+    marker = repo.parent / "fsmonitor-ran"
+    _src_git(repo, "config", "core.fsmonitor", f"touch {marker}")  # hostile repository config
+    index_before = (repo / ".git" / "index").read_bytes()
+    ws = Workspace.create(repo)
+    ws.cleanup()
+    assert not marker.exists()
+    assert (repo / ".git" / "index").read_bytes() == index_before
