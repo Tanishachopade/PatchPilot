@@ -3,6 +3,7 @@ from __future__ import annotations
 from pydantic import Field, model_validator
 
 from patchpilot.sandbox.paths import PathViolation, resolve_inside, to_display
+from patchpilot.sandbox.safe_fs import FileTooLargeError, NotRegularFileError, read_regular_file
 from patchpilot.tools.base import Tool, ToolContext, ToolError, ToolErrorCode, ToolInput, ToolOutput
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -44,14 +45,21 @@ class ReadFileTool(Tool[ReadFileInput, ReadFileOutput]):
             path = resolve_inside(root, args.path)
         except PathViolation as exc:
             raise ToolError(ToolErrorCode.RESTRICTED, str(exc)) from exc
-        if not path.exists():
-            raise ToolError(ToolErrorCode.NOT_FOUND, f"No such file: {args.path}")
-        if not path.is_file():
-            raise ToolError(ToolErrorCode.VALIDATION, f"Not a regular file: {args.path}")
-        if path.stat().st_size > MAX_FILE_BYTES:
-            raise ToolError(ToolErrorCode.RESTRICTED, "File is larger than 2 MiB")
         try:
-            text = path.read_text(encoding="utf-8")
+            # Opened component by component without following symlinks (safe_fs),
+            # so the file read is exactly the one that passed the check above.
+            data = read_regular_file(root, path, MAX_FILE_BYTES).data
+        except FileNotFoundError as exc:
+            raise ToolError(ToolErrorCode.NOT_FOUND, f"No such file: {args.path}") from exc
+        except NotRegularFileError as exc:
+            code = ToolErrorCode.VALIDATION if exc.kind == "directory" else ToolErrorCode.RESTRICTED
+            raise ToolError(code, f"Not a regular file ({exc.kind}): {args.path}") from exc
+        except PathViolation as exc:
+            raise ToolError(ToolErrorCode.RESTRICTED, str(exc)) from exc
+        except FileTooLargeError as exc:
+            raise ToolError(ToolErrorCode.RESTRICTED, "File is larger than 2 MiB") from exc
+        try:
+            text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ToolError(ToolErrorCode.RESTRICTED, "File is binary or not UTF-8") from exc
         lines = text.splitlines(keepends=True)

@@ -3,11 +3,13 @@ only later evaluation and review decide that."""
 
 from __future__ import annotations
 
-import hashlib
+from pathlib import Path
 
 from pydantic import Field
 
-from patchpilot.sandbox.workspace import WorkspaceError
+from patchpilot.sandbox.patch import PatchPolicyError, ValidatedPatch, validate_patch
+from patchpilot.sandbox.paths import PathViolation, resolve_inside
+from patchpilot.sandbox.workspace import Workspace, WorkspaceError
 from patchpilot.tools.base import (
     Submission,
     Tool,
@@ -47,7 +49,12 @@ class SubmitPatchTool(Tool[SubmitPatchInput, SubmitPatchOutput]):
             patch = ctx.workspace.diff()
         except WorkspaceError as exc:
             raise ToolError(ToolErrorCode.ENVIRONMENT, str(exc), fatal=True) from exc
-        digest = hashlib.sha256(patch.encode("utf-8")).hexdigest()
+        try:
+            checked = validate_patch(patch)
+            _check_against_workspace(checked, ctx.workspace, stats.files_changed)
+        except PatchPolicyError as exc:
+            raise ToolError(ToolErrorCode.RESTRICTED, f"Patch rejected: {exc}") from exc
+        digest = checked.fingerprint
         ctx.submission = Submission(
             summary=args.summary, patch=patch, patch_sha256=digest, stats=stats
         )
@@ -58,3 +65,20 @@ class SubmitPatchTool(Tool[SubmitPatchInput, SubmitPatchOutput]):
             patch_sha256=digest,
             note="Patch recorded for human review. It has not been evaluated.",
         )
+
+
+def _check_against_workspace(
+    checked: ValidatedPatch, workspace: Workspace, changed: list[str]
+) -> None:
+    """The patch must name exactly the changed files, each a real (non-symlink)
+    regular file inside the workspace."""
+    if sorted(checked.paths) != sorted(changed):
+        raise PatchPolicyError("the patch does not match the files changed in the workspace")
+    root = workspace.root.resolve()
+    for name in checked.paths:
+        try:
+            resolved = resolve_inside(root, name)
+        except PathViolation as exc:
+            raise PatchPolicyError(f"{name}: {exc}") from exc
+        if resolved != root / Path(name) or not resolved.is_file() or resolved.is_symlink():
+            raise PatchPolicyError(f"{name}: not a regular file in the workspace")

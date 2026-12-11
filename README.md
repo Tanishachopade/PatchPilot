@@ -2,7 +2,7 @@
 
 An evaluated and observable AI agent for resolving software issues. The agent works through a fixed set of controlled tools, uses test feedback, and waits for human approval before anything is exported.
 
-> **Status: Phase 2 (Agent and tools) complete; awaiting review.** The agent loop, the six tools and a minimal Docker test runner work. Approval-gated patch export, evaluation, tracing and the dashboard are **not implemented yet**. See [`PROJECT_STATUS.md`](PROJECT_STATUS.md) for exactly what works today and [`docs/design/phase0-technical-design.md`](docs/design/phase0-technical-design.md) for the approved design.
+> **Status: Phase 3 (Sandbox hardening and human approval) complete; awaiting review.** The agent loop, the six tools, a hardened Docker test runner, patch validation and an approval-gated export work. Evaluation, tracing and the dashboard are **not implemented yet**. See [`PROJECT_STATUS.md`](PROJECT_STATUS.md) for exactly what works today, [`docs/security.md`](docs/security.md) for the security model and its limits, and [`docs/design/phase0-technical-design.md`](docs/design/phase0-technical-design.md) for the approved design.
 
 ## Problem statement
 
@@ -15,13 +15,19 @@ PatchPilot never pushes to GitHub or opens pull requests.
 
 ## What works today
 
+**Phase 3: sandbox hardening and human approval** (details and limits in [`docs/security.md`](docs/security.md))
+- **Hardened test container:** in addition to Phase 2's controls, a private IPC and cgroup namespace, no daemon logs, no core dumps, bounded open files, a `noexec` `/tmp`, the image run by its pinned ID, and a refusal to run if the daemon has seccomp disabled. Capability drop, no-new-privileges, CPU and process limits are now tested against real Docker.
+- **Race-free file access:** tools open files component by component without following symlinks, refuse FIFOs and other special files, and write atomically, so a write cannot escape through a swapped directory, a symlink or a hard link.
+- **Byte-exact, validated patches:** CRLF and gitignored files are handled correctly, a repository's `.gitattributes` cannot alter the patch, and a strict validator refuses deletions, renames, mode changes, symlinks, binaries, unsafe paths and malformed hunks. The fingerprint (SHA-256) is deterministic.
+- **Human approval gate:** `agent run --save-dir` stores the run; `review show`, `review approve`/`reject` (you must type the patch fingerprint) and `review export`. Export is refused unless the latest decision approves the exact current patch, never writes inside the original repository, never overwrites, and checks the patch still applies. Nothing is pushed or applied for you.
+
 **Phase 2: agent and tools**
 - **Agent loop** (`agent/loop.py`): sends the conversation and tool specs to the provider, validates every tool call, executes valid ones, returns a result for every call, and repeats until the model submits a patch or a limit stops it.
   - Limits: steps, tool calls, test runs, wall-clock time, tokens, optional cost (fails closed when cost is unknown), consecutive invalid outputs, consecutive tool errors, identical repeated calls.
   - `termination_reason` (why the loop stopped) is kept separate from `outcome`, which stays `not_evaluated`: a submitted patch is **not** a resolved issue.
 - **Exactly six tools** behind a central registry: `list_files`, `read_file`, `search_code` (ripgrep), `run_tests`, `apply_edit`, `submit_patch`. Each has a strict Pydantic input schema (`additionalProperties: false`), path checks against traversal, `.git` and symlink escapes, and structured errors.
 - **Working copies:** the agent only ever touches a temporary copy of the repository with its own baseline git commit; the original is never written to.
-- **Minimal Docker test runner:** pytest runs in a container with no network, CPU/memory/PID limits, a read-only root filesystem and read-only workspace, a non-root user, all capabilities dropped, no host environment variables, and a wall-clock timeout. The model can only choose pytest targets.
+- **Docker test runner:** pytest runs in a container with no network, CPU/memory/PID limits, a read-only root filesystem and read-only workspace, a non-root user, all capabilities dropped, no host environment variables, and a wall-clock timeout. The model can only choose pytest targets.
 
 **Phase 1: foundation**
 
@@ -37,7 +43,7 @@ PatchPilot never pushes to GitHub or opens pull requests.
 - **Retry wrapper:** bounded exponential backoff with full jitter, honouring `retry-after`, with every attempt counted.
 - **Cost estimation** from a price table with recorded sources. Unknown prices give "unavailable" instead of a guess.
 - **Logging** that redacts API-key-shaped strings.
-- **CLI:** `patchpilot version`, `patchpilot config show`, `patchpilot llm smoke`, and (Phase 2) `patchpilot agent run`.
+- **CLI:** `patchpilot version`, `patchpilot config show`, `patchpilot llm smoke`, (Phase 2) `patchpilot agent run`, and (Phase 3) `patchpilot review show|approve|reject|export`.
 
 ## Setup
 
@@ -74,6 +80,21 @@ uv run patchpilot agent run --repo tests/fixtures/sample_repo --issue-file tests
 ```
 The replay script is written by hand, so this demonstrates the machinery, not model capability.
 
+Review and export a patch (human approval gate):
+```bash
+uv run patchpilot agent run --repo tests/fixtures/sample_repo --issue-file tests/fixtures/sample_repo/ISSUE.md --script configs/replay/agent_demo.json --save-dir runs
+```
+```bash
+uv run patchpilot review show runs/<RUN_ID>
+```
+```bash
+uv run patchpilot review approve runs/<RUN_ID> --fingerprint <FINGERPRINT> --reviewer "Your Name"
+```
+```bash
+uv run patchpilot review export runs/<RUN_ID> --out fix.patch
+```
+`scripts/demo_review.sh` runs this whole flow, including the refusals, and is part of CI.
+
 ## Development checks (same as CI)
 
 ```bash
@@ -101,5 +122,5 @@ Python 3.12, Pydantic, Typer, the Anthropic Python SDK, Docker, ripgrep, pytest,
 - **Limitations today:**
   - the agent has only been driven by scripted replay responses, never by a real model;
   - the Anthropic adapter is unverified against the live API;
-  - proposed patches are printed, not exported; approval-gated export is Phase 3;
-  - Docker isolation has known limits (root daemon, shared kernel, uncapped workspace disk use); see `PROJECT_STATUS.md` and the design document §9.
+  - approval records are local files, not signed: they record a decision but cannot prove who made it;
+  - Docker isolation has known limits (root daemon, shared kernel, no user namespaces, uncapped output-directory disk use); see [`docs/security.md`](docs/security.md).

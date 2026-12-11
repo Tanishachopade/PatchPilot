@@ -55,5 +55,8 @@ jobs:
           --issue-file tests/fixtures/sample_repo/ISSUE.md
           --script configs/replay/agent_demo.json --task-id ci-demo
 
+      - name: Approval-gate demo (export refused until approved; original repo untouched)
+        run: scripts/demo_review.sh
+
       - name: Original fixture repository is unchanged
         run: git diff --exit-code -- tests/fixtures

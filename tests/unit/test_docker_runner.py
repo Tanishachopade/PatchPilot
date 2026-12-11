@@ -18,8 +18,16 @@ JUNIT_FAIL = b"""<?xml version="1.0" encoding="utf-8"?>
 </testsuite></testsuites>"""
 
 
+IMAGE_ID = "sha256:" + "ab" * 32
+SECURE_DAEMON = '["name=seccomp,profile=builtin"]'
+
+
+def _proc(exit_code: int, output: str) -> dr.ProcessResult:
+    return dr.ProcessResult(exit_code=exit_code, output=output, timed_out=False, truncated=False)
+
+
 class FakeProcesses:
-    """Records argv/env; answers `image inspect`, `run` and `kill` from scripted values."""
+    """Records argv/env; answers `info`, `image inspect`, `run` and `kill` from scripted values."""
 
     def __init__(
         self,
@@ -27,21 +35,23 @@ class FakeProcesses:
         run_result: dr.ProcessResult,
         junit: bytes | None = None,
         inspect_exit: int = 0,
+        inspect_output: str = IMAGE_ID,
+        info: dr.ProcessResult | None = None,
     ) -> None:
         self.run_result = run_result
         self.junit = junit
         self.inspect_exit = inspect_exit
+        self.inspect_output = inspect_output
+        self.info = info if info is not None else _proc(0, SECURE_DAEMON)
         self.calls: list[tuple[list[str], float, dict[str, str]]] = []
 
     def __call__(self, argv: list[str], timeout: float, env: dict[str, str]) -> dr.ProcessResult:
         self.calls.append((argv, timeout, env))
+        if argv[1] == "info":
+            return self.info
         if argv[1:3] == ["image", "inspect"]:
-            return dr.ProcessResult(
-                exit_code=self.inspect_exit,
-                output="no such image",
-                timed_out=False,
-                truncated=False,
-            )
+            output = self.inspect_output if self.inspect_exit == 0 else "no such image"
+            return _proc(self.inspect_exit, output)
         if argv[1] == "kill":
             return dr.ProcessResult(exit_code=0, output="", timed_out=False, truncated=False)
         assert argv[1] == "run"
@@ -91,7 +101,9 @@ def test_command_has_fixed_isolation_flags(tmp_path: Path) -> None:
     assert mounts[0] == f"type=bind,source={tmp_path},target=/workspace,readonly"
     assert len(mounts) == 2  # workspace (read-only) and the private output dir only
     # The command is fixed: pytest with fixed options, then the validated targets.
-    image_index = argv.index("patchpilot-sandbox:py3.12")
+    # The image is pinned by the ID checked in preflight, not referenced by its tag.
+    assert "patchpilot-sandbox:py3.12" not in argv
+    image_index = argv.index(IMAGE_ID)
     assert argv[image_index + 1 : image_index + 4] == ["python", "-m", "pytest"]
     assert argv[-1] == "test_x.py::test_a"
 
@@ -251,3 +263,83 @@ def test_run_capped_keeps_only_the_tail_and_enforces_timeout() -> None:
     )
     assert slow.timed_out is True
     assert slow.exit_code is None
+
+
+# -- Phase 3 hardening -----------------------------------------------------------------------
+
+
+def test_command_has_phase3_hardening_flags(tmp_path: Path) -> None:
+    fake = FakeProcesses(run_result=_result(0), junit=JUNIT_FAIL)
+    _runner(fake).run(tmp_path, [])
+    argv = fake.run_argv()
+    assert _flag_value(argv, "--log-driver") == ["none"]
+    assert _flag_value(argv, "--ipc") == ["private"]
+    assert _flag_value(argv, "--cgroupns") == ["private"]
+    assert _flag_value(argv, "--ulimit") == ["core=0", "nofile=1024:1024"]
+    assert _flag_value(argv, "--tmpfs") == ["/tmp:rw,nosuid,nodev,noexec,size=64m"]
+    # Nothing that would widen the container's privileges is ever present.
+    for forbidden in (
+        "--privileged",
+        "--cap-add",
+        "--device",
+        "--volume",
+        "-v",
+        "--pid",
+        "--userns",
+        "--env-file",
+        "--add-host",
+        "--dns",
+        "--entrypoint",
+    ):
+        assert forbidden not in argv
+    assert not any(a.startswith(("--security-opt=seccomp", "--network=")) for a in argv)
+    assert _flag_value(argv, "--security-opt") == ["no-new-privileges"]
+
+
+def test_only_two_mounts_and_only_the_output_dir_is_writable(tmp_path: Path) -> None:
+    fake = FakeProcesses(run_result=_result(0))
+    _runner(fake).run(tmp_path, [])
+    mounts = _flag_value(fake.run_argv(), "--mount")
+    assert len(mounts) == 2
+    assert mounts[0].endswith(",readonly")
+    assert mounts[1].endswith(f"target={dr.CONTAINER_OUTPUT}")
+    out_dir = Path(mounts[1].split("source=", 1)[1].split(",", 1)[0])
+    assert not out_dir.is_relative_to(tmp_path)  # never inside the workspace
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        _proc(0, '["name=apparmor"]'),
+        _proc(0, '["name=seccomp,profile=unconfined"]'),
+        _proc(0, "[]"),
+        _proc(0, "not json"),
+        _proc(0, '{"name": "seccomp"}'),
+        _proc(1, "Cannot connect to the Docker daemon"),
+    ],
+)
+def test_daemon_without_seccomp_or_unreachable_is_refused(
+    tmp_path: Path, info: dr.ProcessResult
+) -> None:
+    fake = FakeProcesses(run_result=_result(0), info=info)
+    with pytest.raises(dr.TestRunnerError):
+        _runner(fake).run(tmp_path, [])
+    assert all(c[0][1] != "run" for c in fake.calls)
+
+
+@pytest.mark.parametrize(
+    "options",
+    ['["name=seccomp,profile=builtin"]', '["name=apparmor","name=seccomp,profile=default"]'],
+)
+def test_daemon_with_seccomp_is_accepted(options: str) -> None:
+    dr.check_daemon_security(options)
+
+
+@pytest.mark.parametrize(
+    "output", ["", "patchpilot-sandbox:py3.12", "sha256:xyz", "sha256:" + "a" * 63]
+)
+def test_unexpected_image_id_is_refused(tmp_path: Path, output: str) -> None:
+    fake = FakeProcesses(run_result=_result(0), inspect_output=output)
+    with pytest.raises(dr.TestRunnerError, match="not available"):
+        _runner(fake).run(tmp_path, [])
+    assert all(c[0][1] != "run" for c in fake.calls)

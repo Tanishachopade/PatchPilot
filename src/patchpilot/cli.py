@@ -5,6 +5,11 @@ Commands:
   patchpilot config show [--config PATH]
   patchpilot llm smoke --script PATH [--config PATH] [--pricing PATH]
   patchpilot agent run --repo PATH --issue-file PATH [--script PATH] [--config PATH]
+                       [--save-dir DIR]
+  patchpilot review show RUN_DIR
+  patchpilot review approve RUN_DIR --fingerprint SHA256 --reviewer NAME [--note TEXT]
+  patchpilot review reject RUN_DIR --fingerprint SHA256 --reviewer NAME --reason TEXT
+  patchpilot review export RUN_DIR --out FILE
 
 The smoke command drives the replay provider through the same factory-style
 wiring (retry wrapper, request/response types, cost estimation) that the agent
@@ -16,6 +21,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -46,7 +52,10 @@ from patchpilot.llm.types import (
     ToolResultBlock,
 )
 from patchpilot.log import configure_logging
+from patchpilot.review.gate import approve, export_patch, reject, review_state
+from patchpilot.review.store import ReviewError, RunStore
 from patchpilot.sandbox.docker_runner import DockerTestRunner
+from patchpilot.sandbox.patch import PatchPolicyError, validate_patch
 from patchpilot.sandbox.workspace import Workspace, WorkspaceError
 from patchpilot.tools.base import ToolContext
 from patchpilot.tools.registry import build_registry
@@ -58,6 +67,10 @@ app.add_typer(config_app, name="config")
 agent_app = typer.Typer(no_args_is_help=True, help="Run the agent.")
 app.add_typer(llm_app, name="llm")
 app.add_typer(agent_app, name="agent")
+review_app = typer.Typer(
+    no_args_is_help=True, help="Human review: approve or reject a saved run, export its patch."
+)
+app.add_typer(review_app, name="review")
 
 ConfigOption = Annotated[
     Path | None, typer.Option("--config", "-c", help="TOML config file (default: built-ins).")
@@ -220,6 +233,10 @@ def agent_run(
     json_out: Annotated[
         Path | None, typer.Option(help="Also write the full run record here as JSON.")
     ] = None,
+    save_dir: Annotated[
+        Path | None,
+        typer.Option(help="Save a submitted patch here for human review (run directory)."),
+    ] = None,
     keep_workspace: Annotated[
         bool, typer.Option(help="Keep the temporary working copy for inspection.")
     ] = False,
@@ -262,6 +279,10 @@ def agent_run(
         _print_agent_result(result)
         if json_out is not None:
             json_out.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+        if save_dir is not None and result.submission is not None:
+            store = RunStore.save(save_dir, result, repo, datetime.now(UTC))
+            typer.echo(f"saved for review: {store.directory}")
+            typer.echo(f"next: patchpilot review show {store.directory}")
     finally:
         if keep_workspace:
             typer.echo(f"working copy kept at: {workspace.root}")
@@ -269,3 +290,103 @@ def agent_run(
             workspace.cleanup()
     if result.termination_reason is not TerminationReason.PATCH_SUBMITTED:
         raise typer.Exit(code=1)
+
+
+RunDirArg = Annotated[Path, typer.Argument(help="Run directory created by 'agent run --save-dir'.")]
+ReviewerOption = Annotated[str, typer.Option(help="Your name, recorded with the decision.")]
+FingerprintOption = Annotated[
+    str, typer.Option(help="SHA-256 fingerprint of the patch you reviewed (from 'review show').")
+]
+
+
+def _store_or_exit(run_dir: Path) -> RunStore:
+    if not run_dir.is_dir():
+        typer.echo(f"error: not a run directory: {run_dir}", err=True)
+        raise typer.Exit(code=2)
+    return RunStore(run_dir)
+
+
+def _refused(exc: Exception) -> typer.Exit:
+    typer.echo(f"refused: {exc}", err=True)
+    return typer.Exit(code=1)
+
+
+@review_app.command("show")
+def review_show(run_dir: RunDirArg) -> None:
+    """Show a saved run's patch, its fingerprint, validation result and review status."""
+    store = _store_or_exit(run_dir)
+    try:
+        manifest = store.manifest()
+        state = review_state(store)
+        patch = store.patch_text()
+        decisions = store.decisions()
+    except ReviewError as exc:
+        raise _refused(exc) from exc
+    typer.echo(f"run: {manifest.run_id} | task: {manifest.task_id}")
+    typer.echo(f"original repository: {manifest.source_repo}")
+    typer.echo(f"status: {state.status}")
+    typer.echo(f"fingerprint (sha256): {state.current_fingerprint}")
+    try:
+        checked = validate_patch(patch)
+        for f in checked.files:
+            typer.echo(f"  {f.change}: {f.path} (+{f.additions} -{f.deletions})")
+        typer.echo("validation: passed")
+    except PatchPolicyError as exc:
+        typer.echo(f"validation: FAILED: {exc}")
+    for d in decisions:
+        typer.echo(f"decision: {d.at.isoformat()} {d.action} by {d.reviewer} "
+                   f"[{d.patch_sha256[:12]}] {d.note}")  # fmt: skip
+    typer.echo("--- patch ---")
+    typer.echo(patch, nl=False)
+    typer.echo("--- end of patch ---")
+    if state.status in ("pending", "stale"):
+        typer.echo("To approve after reviewing the patch above:")
+        typer.echo(f"  patchpilot review approve {run_dir} --fingerprint "
+                   f"{state.current_fingerprint} --reviewer NAME")  # fmt: skip
+
+
+@review_app.command("approve")
+def review_approve(
+    run_dir: RunDirArg,
+    fingerprint: FingerprintOption,
+    reviewer: ReviewerOption,
+    note: Annotated[str, typer.Option(help="Optional comment.")] = "",
+) -> None:
+    """Approve exactly the patch with this fingerprint. Approval does not export anything."""
+    store = _store_or_exit(run_dir)
+    try:
+        decision = approve(store, fingerprint=fingerprint, reviewer=reviewer, note=note)
+    except (ReviewError, ValueError) as exc:
+        raise _refused(exc) from exc
+    typer.echo(f"approved {decision.patch_sha256} by {decision.reviewer}")
+
+
+@review_app.command("reject")
+def review_reject(
+    run_dir: RunDirArg,
+    fingerprint: FingerprintOption,
+    reviewer: ReviewerOption,
+    reason: Annotated[str, typer.Option(help="Why the patch is rejected.")],
+) -> None:
+    """Reject the patch with this fingerprint (outcome: user_rejected)."""
+    store = _store_or_exit(run_dir)
+    try:
+        decision = reject(store, fingerprint=fingerprint, reviewer=reviewer, reason=reason)
+    except (ReviewError, ValueError) as exc:
+        raise _refused(exc) from exc
+    typer.echo(f"rejected {decision.patch_sha256} by {decision.reviewer}")
+
+
+@review_app.command("export")
+def review_export(
+    run_dir: RunDirArg,
+    out: Annotated[Path, typer.Option(help="New file to write the approved patch to.")],
+) -> None:
+    """Write an APPROVED patch to a new file. Never applies, commits or pushes it."""
+    store = _store_or_exit(run_dir)
+    try:
+        report = export_patch(store, out)
+    except ReviewError as exc:
+        raise _refused(exc) from exc
+    typer.echo(f"exported {report.fingerprint} ({', '.join(report.files)}) to {report.path}")
+    typer.echo("The original repository was not modified. Apply it yourself with: git apply")

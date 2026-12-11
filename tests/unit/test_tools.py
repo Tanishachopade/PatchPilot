@@ -399,3 +399,38 @@ def test_submit_patch_records_submission(ctx: ToolContext) -> None:
 def test_submit_patch_requires_summary() -> None:
     assert invalid("submit_patch").code == "invalid_arguments"
     assert invalid("submit_patch", summary="").code == "invalid_arguments"
+
+
+# -- Phase 3: special files and patch policy ------------------------------------------------
+
+
+def test_read_and_edit_refuse_fifos_without_blocking(ctx: ToolContext) -> None:
+    os.mkfifo(ctx.workspace.root / "pipe")
+    read = call(ctx, "read_file", path="pipe")
+    assert (read.status, read.error_code) == ("error", "restricted")
+    edit = call(ctx, "apply_edit", path="pipe", old_text="a", new_text="b")
+    assert edit.status == "error"
+
+
+def test_apply_edit_does_not_write_through_hard_links(ctx: ToolContext, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.py"
+    outside.write_text("value = 1\n")
+    os.link(outside, ctx.workspace.root / "linked.py")
+    ok(call(ctx, "apply_edit", path="linked.py", old_text="value = 1", new_text="value = 2"))
+    assert outside.read_text() == "value = 1\n"
+
+
+def test_submit_patch_rejects_changes_no_tool_could_make(ctx: ToolContext) -> None:
+    # Simulates repository test code tampering with the workspace during run_tests.
+    (ctx.workspace.root / "test_calculator.py").unlink()
+    result = call(ctx, "submit_patch", summary="sneaky")
+    assert (result.status, result.error_code) == ("error", "restricted")
+    assert "deletions" in (result.error_message or "")
+    assert ctx.submission is None
+
+
+def test_submit_patch_rejects_new_symlinks(ctx: ToolContext) -> None:
+    os.symlink("/etc/passwd", ctx.workspace.root / "passwd")
+    result = call(ctx, "submit_patch", summary="sneaky")
+    assert (result.status, result.error_code) == ("error", "restricted")
+    assert ctx.submission is None

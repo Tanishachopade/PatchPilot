@@ -10,3 +10,6 @@ build/
 .env
 *.sqlite3
 *.db
+
+# Saved review runs (agent run --save-dir runs)
+runs/

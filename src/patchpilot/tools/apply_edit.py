@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import difflib
-import os
-import tempfile
 from pathlib import Path
 
 from pydantic import Field
 
 from patchpilot.sandbox.paths import PathViolation, normalize_relative, resolve_inside, to_display
+from patchpilot.sandbox.safe_fs import (
+    FileTooLargeError,
+    NotRegularFileError,
+    read_regular_file,
+    write_regular_file,
+)
 from patchpilot.tools.base import Tool, ToolContext, ToolError, ToolErrorCode, ToolInput, ToolOutput
 
 MAX_FILE_BYTES = 1024 * 1024
@@ -60,27 +64,34 @@ class ApplyEditTool(Tool[ApplyEditInput, ApplyEditOutput]):
         return self._replace(root, path, args)
 
     def _create(self, root: Path, path: Path, text: str) -> ApplyEditOutput:
-        if path.exists() or path.is_symlink():
+        try:
+            write_regular_file(root, path, text.encode("utf-8"), mode=0o644, create_new=True)
+        except FileExistsError as exc:
             raise ToolError(
                 ToolErrorCode.VALIDATION, "File already exists; give old_text to modify it"
-            )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write(path, text, mode=0o644)
-        return ApplyEditOutput(
-            path=to_display(root, path), created=True, diff=_diff("", text, to_display(root, path))
-        )
+            ) from exc
+        except NotADirectoryError as exc:
+            raise ToolError(ToolErrorCode.VALIDATION, "A parent path is not a directory") from exc
+        except PathViolation as exc:
+            raise ToolError(ToolErrorCode.RESTRICTED, str(exc)) from exc
+        display = to_display(root, path)
+        return ApplyEditOutput(path=display, created=True, diff=_diff("", text, display))
 
     def _replace(self, root: Path, path: Path, args: ApplyEditInput) -> ApplyEditOutput:
-        if not path.exists():
-            raise ToolError(ToolErrorCode.NOT_FOUND, f"No such file: {args.path}")
-        if not path.is_file():
-            raise ToolError(ToolErrorCode.VALIDATION, f"Not a regular file: {args.path}")
-        if path.stat().st_size > MAX_FILE_BYTES:
-            raise ToolError(ToolErrorCode.RESTRICTED, "File is larger than 1 MiB")
         try:
-            # newline="" keeps \r\n line endings intact on read and write.
-            with path.open(encoding="utf-8", newline="") as handle:
-                original = handle.read()
+            current = read_regular_file(root, path, MAX_FILE_BYTES)
+        except FileNotFoundError as exc:
+            raise ToolError(ToolErrorCode.NOT_FOUND, f"No such file: {args.path}") from exc
+        except NotRegularFileError as exc:
+            code = ToolErrorCode.VALIDATION if exc.kind == "directory" else ToolErrorCode.RESTRICTED
+            raise ToolError(code, f"Not a regular file ({exc.kind}): {args.path}") from exc
+        except PathViolation as exc:
+            raise ToolError(ToolErrorCode.RESTRICTED, str(exc)) from exc
+        except FileTooLargeError as exc:
+            raise ToolError(ToolErrorCode.RESTRICTED, "File is larger than 1 MiB") from exc
+        try:
+            # Decoding bytes directly keeps \r\n line endings intact.
+            original = current.data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ToolError(ToolErrorCode.RESTRICTED, "File is binary or not UTF-8") from exc
         occurrences = original.count(args.old_text)
@@ -92,24 +103,15 @@ class ApplyEditTool(Tool[ApplyEditInput, ApplyEditOutput]):
                 f"old_text occurs {occurrences} times; include more context to make it unique",
             )
         updated = original.replace(args.old_text, args.new_text, 1)
-        if len(updated.encode("utf-8")) > MAX_FILE_BYTES:
+        encoded = updated.encode("utf-8")
+        if len(encoded) > MAX_FILE_BYTES:
             raise ToolError(ToolErrorCode.RESTRICTED, "Edited file would exceed 1 MiB")
-        _atomic_write(path, updated, mode=path.stat().st_mode & 0o777)
+        try:
+            write_regular_file(root, path, encoded, mode=current.mode, create_new=False)
+        except (FileNotFoundError, PathViolation) as exc:
+            raise ToolError(ToolErrorCode.RESTRICTED, f"File changed during edit: {exc}") from exc
         display = to_display(root, path)
         return ApplyEditOutput(path=display, created=False, diff=_diff(original, updated, display))
-
-
-def _atomic_write(path: Path, text: str, *, mode: int) -> None:
-    """Write via a temp file and rename, so a failure never leaves a half-written file."""
-    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".patchpilot-edit-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(text)
-        os.chmod(temp_name, mode)
-        os.replace(temp_name, path)
-    except BaseException:
-        Path(temp_name).unlink(missing_ok=True)
-        raise
 
 
 def _diff(before: str, after: str, name: str) -> str:

@@ -1,4 +1,4 @@
-"""Minimal Docker test runner (Phase 2; hardened further in Phase 3).
+"""Docker test runner (minimal in Phase 2, hardened in Phase 3; see docs/security.md).
 
 Responsibilities are split between host and container:
 
@@ -13,15 +13,25 @@ options. It can only pass pytest targets, which `run_tests` validates first.
 
 Security-relevant choices fixed here (not configurable):
   --network none, --cap-drop ALL, --security-opt no-new-privileges,
-  --read-only root filesystem with a small tmpfs /tmp, non-root --user 65534,
-  --pull never (a wrong image name can never pull from a registry),
-  workspace mounted READ-ONLY, no host environment variables passed in.
+  --read-only root filesystem; the only writable places are a small
+  noexec tmpfs /tmp and a private output directory for the JUnit report,
+  non-root --user 65534, private IPC and cgroup namespaces,
+  ulimits (no core dumps, bounded open files), --log-driver none (output is
+  streamed to PatchPilot, never stored by the daemon on the host),
+  --pull never, and the image pinned by ID once checked (a re-tagged image
+  cannot be swapped in mid-run), workspace mounted READ-ONLY, no host
+  environment variables passed in.
+
+Before the first run, the daemon must report an active seccomp profile; a
+daemon with seccomp disabled is refused (fail closed).
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -149,6 +159,24 @@ def run_capped(argv: list[str], timeout_s: float, env: dict[str, str]) -> Proces
     )
 
 
+_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def check_daemon_security(security_options_json: str) -> None:
+    """Refuse a daemon that runs containers without seccomp (fail closed)."""
+    try:
+        options = json.loads(security_options_json)
+    except json.JSONDecodeError as exc:
+        raise TestRunnerError("Could not read the Docker daemon's security options") from exc
+    if not isinstance(options, list) or not all(isinstance(o, str) for o in options):
+        raise TestRunnerError("Unexpected format of the Docker daemon's security options")
+    seccomp = [o for o in options if "name=seccomp" in o.split(",")]
+    if not seccomp or any("profile=unconfined" in o.split(",") for o in seccomp):
+        raise TestRunnerError(
+            "The Docker daemon does not apply a seccomp profile; refusing to run tests"
+        )
+
+
 def docker_cli_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k.upper() in _DOCKER_CLI_ENV_KEYS}
 
@@ -165,6 +193,8 @@ class DockerTestRunner:
         self._run_process = process_runner
         self._which = which
         self._preflight_done = False
+        # Replaced by the immutable image ID once the preflight check passes.
+        self._image_ref = config.image
 
     def build_command(
         self, workspace: Path, output_dir: Path, container_name: str, targets: Sequence[str]
@@ -180,21 +210,26 @@ class DockerTestRunner:
             "--label", "patchpilot=test-run",
             "--pull", "never",
             "--network", "none",
+            "--ipc", "private",
+            "--cgroupns", "private",
+            "--log-driver", "none",
             "--cpus", str(cfg.cpus),
             "--memory", f"{cfg.memory_mb}m",
             "--memory-swap", f"{cfg.memory_mb}m",
             "--pids-limit", str(cfg.pids_limit),
+            "--ulimit", "core=0",
+            "--ulimit", "nofile=1024:1024",
             "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges",
             "--read-only",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m",
             "--user", CONTAINER_USER,
             "--env", "PYTHONDONTWRITEBYTECODE=1",
             "--env", "HOME=/tmp",
             "--mount", f"type=bind,source={workspace},target={CONTAINER_WORKSPACE},readonly",
             "--mount", f"type=bind,source={output_dir},target={CONTAINER_OUTPUT}",
             "--workdir", CONTAINER_WORKSPACE,
-            cfg.image,
+            self._image_ref,
             "python", "-m", "pytest",
             "-q", "--tb=short", "-rfE", "--color=no",
             "-p", "no:cacheprovider",
@@ -205,19 +240,29 @@ class DockerTestRunner:
     def _preflight(self) -> None:
         if self._preflight_done:
             return
-        if self._which(self._config.docker_binary) is None:
-            raise TestRunnerError(f"Docker CLI '{self._config.docker_binary}' not found on PATH")
-        result = self._run_process(
-            [self._config.docker_binary, "image", "inspect", "--format", "{{.Id}}",
-             self._config.image],
+        docker = self._config.docker_binary
+        if self._which(docker) is None:
+            raise TestRunnerError(f"Docker CLI '{docker}' not found on PATH")
+        info = self._run_process(
+            [docker, "info", "--format", "{{json .SecurityOptions}}"],
             _KILL_TIMEOUT_S,
             docker_cli_env(),
-        )  # fmt: skip
-        if result.exit_code != 0:
+        )
+        if info.exit_code != 0:
+            raise TestRunnerError(f"Docker daemon is not reachable: {info.output.strip()[-500:]}")
+        check_daemon_security(info.output)
+        result = self._run_process(
+            [docker, "image", "inspect", "--format", "{{.Id}}", self._config.image],
+            _KILL_TIMEOUT_S,
+            docker_cli_env(),
+        )
+        image_id = result.output.strip()
+        if result.exit_code != 0 or not _IMAGE_ID.fullmatch(image_id):
             raise TestRunnerError(
                 f"Sandbox image '{self._config.image}' is not available (is Docker running? "
                 f"run scripts/build_images.sh): {result.output.strip()[-500:]}"
             )
+        self._image_ref = image_id
         self._preflight_done = True
 
     def run(self, workspace: Path, targets: Sequence[str]) -> TestRunResult:

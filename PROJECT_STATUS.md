@@ -1,18 +1,102 @@
 # PatchPilot — Project Status
 
 ## Current phase
-**Phase 2: Agent orchestration and tool system.** Implementation complete; **awaiting review and explicit approval.**
-Phase 3 has **not** started.
+**Phase 3: Sandbox hardening, patch validation and human approval.** Implementation complete; **awaiting review and explicit approval.**
+Phase 4 has **not** started.
 
 ## Approval status
 | Phase | Status |
 |---|---|
 | 0 Inspection & design | Approved (decisions D1–D8, see `docs/design/phase0-technical-design.md` §8) |
-| 1 Foundation | Approved (delivered as a git bundle; GitHub push from the cloud session is blocked with HTTP 403) |
-| 2 Agent and tools | Submitted for review, not yet approved |
-| 3–6 | Not started |
+| 1 Foundation | Approved |
+| 2 Agent and tools | Approved (pushed; CI green on GitHub at `ee48723`) |
+| 3 Sandbox and approval | Submitted for review, not yet approved |
+| 4–6 | Not started |
 
-## Implemented functionality (Phase 2)
+## Implemented functionality (Phase 3)
+The full security model, its tests and its limits are in **`docs/security.md`**.
+
+- **Docker hardening** (`sandbox/docker_runner.py`). Added to the Phase 2 flags: `--ipc private`, `--cgroupns private`, `--log-driver none` (output is streamed to PatchPilot, not stored by the daemon), `--ulimit core=0`, `--ulimit nofile=1024:1024`, and `noexec` on the `/tmp` tmpfs. Before the first run a preflight:
+  1. checks the daemon is reachable;
+  2. refuses to run if the daemon reports seccomp disabled or `profile=unconfined` (fail closed);
+  3. resolves the image tag to its `sha256:` ID once and runs by ID, so a re-tagged image cannot be swapped in.
+  Capability drop, no-new-privileges, seccomp mode, non-root user, CPU quota, PID limit (fork bomb contained), noexec/size-limited `/tmp`, hidden host cgroup paths and log streaming are now **tested against real Docker**.
+- **Race-free file access** (`sandbox/safe_fs.py`, new). `read_file` and `apply_edit` open files by walking from the workspace root with `O_NOFOLLOW`/`O_DIRECTORY` relative to directory descriptors, so a directory swapped for a symlink after the path check is refused at open time. Reads refuse FIFOs, sockets, devices and directories without blocking, with a size cap. Writes use a new temp file (`O_EXCL|O_NOFOLLOW`) renamed into place: never through a symlink or hard link, never half-written, permission bits only (no setuid).
+- **Workspace** (`sandbox/workspace.py`):
+  - refuses repositories containing FIFOs, sockets or device files;
+  - git output is handled as bytes (fixes CRLF corruption found during inspection);
+  - edits to gitignored files are now included (`add --force`, caches excluded);
+  - `.git/info/attributes` neutralises a repository's `.gitattributes` (`-text -eol -filter -ident -working-tree-encoding !diff`) so it cannot alter or hide a change;
+  - full blob IDs (`--full-index`);
+  - new `patch_applies()` (`git apply --check`).
+- **Patch validation** (`sandbox/patch.py`, new). A strict parser allows only modifications of existing regular files and new mode-100644 files. It refuses deletions, renames/copies, mode changes, symlinks, submodules, executables, binary patches, absolute/`..`/`.git`/quoted/control-character paths, header/path mismatches, wrong hunk line counts, duplicate files, a missing final newline, and patches over 2 MiB or 200 files. `patch_fingerprint()` is the SHA-256 of the exact UTF-8 bytes; the same edits in two different working copies give the same patch and fingerprint (tested).
+- **`submit_patch`** now validates the patch and checks that its files are exactly the changed files and are regular files inside the workspace; violations are refused (`restricted`) and the run continues so the model can react.
+- **Human approval gate** (`review/store.py`, `review/gate.py`, new):
+  - `agent run --save-dir DIR` saves a submitted run as `DIR/<run_id>/` (0700; `manifest.json`, `result.json`, `patch.diff` at 0600, created with `O_EXCL`);
+  - `review show` prints the patch, fingerprint, validation result and decisions;
+  - `review approve|reject --fingerprint … --reviewer …` requires the fingerprint of the current patch (rejection also needs `--reason`), and is refused if `patch.diff` no longer matches what the agent submitted;
+  - decisions are appended to `decisions.jsonl`; only the latest approve/reject verdict for the current fingerprint counts; a corrupt log fails closed;
+  - `review export --out FILE` requires an approval of the exact current bytes, re-validates the patch, refuses destinations inside the original repository (also through symlinks), checks the patch still applies to a fresh copy of the original, writes with `O_EXCL|O_NOFOLLOW` (never overwrites), and records the export.
+  - Nothing is ever applied to the original repository, pushed, or opened as a pull request.
+- **CI**: new step `scripts/demo_review.sh`, the full CLI flow with real Docker: export refused before approval, approval with a wrong fingerprint refused, approval, export into the original repository refused, export succeeds with bytes identical to the submitted patch, second export to the same file refused, original repository unchanged.
+
+## Files changed in Phase 3
+Created:
+- `src/patchpilot/sandbox/safe_fs.py`, `src/patchpilot/sandbox/patch.py`
+- `src/patchpilot/review/{__init__,store,gate}.py`
+- `tests/unit/test_safe_fs.py`, `tests/unit/test_patch.py`, `tests/unit/test_review.py`
+- `scripts/demo_review.sh`, `docs/security.md`
+
+Modified:
+- `src/patchpilot/sandbox/docker_runner.py` (flags, preflight, image pinning), `src/patchpilot/sandbox/workspace.py` (bytes, attributes, file-type check, `patch_applies`)
+- `src/patchpilot/tools/read_file.py`, `src/patchpilot/tools/apply_edit.py` (use `safe_fs`), `src/patchpilot/tools/submit_patch.py` (validation)
+- `src/patchpilot/cli.py` (`--save-dir`, `review` commands)
+- `tests/unit/test_docker_runner.py`, `tests/unit/test_workspace.py`, `tests/unit/test_tools.py`, `tests/integration/test_docker_sandbox.py` (new tests; the fake Docker CLI now also answers the new `docker info` preflight call)
+- `.github/workflows/ci.yml`, `.gitignore` (`runs/`), `README.md`, `PROJECT_STATUS.md`
+
+Deleted: none. No existing test was removed or weakened. The six-tool interface and every tool's input schema are unchanged.
+
+## Tests executed (actual results, 2026-12-11)
+| Command | Result |
+|---|---|
+| `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` | **409 passed, 0 failed, 0 skipped** (295 from Phase 2 + 114 new; includes 12 real-Docker integration tests) |
+| `uv run ruff check` | All checks passed |
+| `uv run ruff format --check` | All files already formatted |
+| `uv run mypy` (strict, `src` + `tests`) | No issues |
+| `scripts/demo_review.sh` (real Docker, replay provider) | Passed; fingerprint `2a3513870b0dc187213cafca1cf15d3bc2459a4666a472966c00a8370cb2cfa3`, identical across separate runs |
+| `git diff --exit-code -- tests/fixtures` after all of the above | Clean |
+| Mutation check: 16 security checks disabled one at a time (O_NOFOLLOW directory walk, approval-required, verdict-for-this-fingerprint, manifest fingerprint, export-inside-source refusal, export apply check, approve fingerprint check, `O_EXCL|O_NOFOLLOW` on export, new-file mode, quoted paths, `.gitattributes` neutralisation, `add --force` in baseline and diff, tmpfs `noexec`, `--log-driver none`, seccomp `unconfined` refusal) | Every one made at least one test fail. One further mutant (`--force` in `diff_stats`) survives because `diff()` always stages first, so it is equivalent in practice |
+
+Real bugs found by the new tests and fixed in this phase:
+- `read_regular_file` on a directory raised `IsADirectoryError` from `os.fdopen` (and leaked the descriptor) instead of a clean "not a regular file" error.
+- A repository `.gitattributes` with `-diff` turned a text edit into a `GIT binary patch`.
+- (Found during inspection, before the tests:) CRLF corruption from reading git output as text, and edits to gitignored files missing from the patch.
+
+Tests per file: `test_tools.py` 68, `test_patch.py` 43, `test_docker_runner.py` 38, `test_review.py` 31, `test_agent_loop.py` 30, `test_anthropic_provider.py` 29, `test_replay.py` 23, `test_config.py` 17, `test_workspace.py` 16, `test_paths.py` 16, `test_registry.py` 14, `test_llm_types.py` 14, `integration/test_docker_sandbox.py` 12, `test_safe_fs.py` 11, `test_decision.py` 11, `test_pricing_and_factory.py` 10, `test_retry.py` 9, `test_domain_and_logging.py` 6, `test_cli.py` 6, `test_cli_agent.py` 5.
+
+## Implementation decisions and deviations from the Phase 0 design (for review)
+- **Approval interface is the CLI for now.** The master prompt puts approval controls in the Streamlit dashboard (Phase 5). Phase 3 implements the gate itself in `review/gate.py` with a CLI front end; the dashboard will call the same functions.
+- **Approval records are JSON files, not SQLite.** Run storage in SQLite belongs to Phase 4. The run directory format is versioned (`format_version: 1`) so Phase 4 can import or replace it.
+- **Patch policy is stricter than git.** Deletions, renames and mode changes are refused because no PatchPilot tool can make them; seeing one means something other than the tools changed the workspace.
+- **Image pinned by ID at preflight** rather than by digest in config: locally built images have no registry digest.
+- **Seccomp: fail closed on the daemon's report** rather than shipping a custom profile; a custom profile would be more brittle across Docker versions.
+
+## Outstanding issues
+- **Never run with a real model.** The agent has only been driven by hand-written replay scripts; the Anthropic adapter has never made a real request (no key authorised).
+- **The Phase 3 CI step has not run on GitHub yet** (it runs on the next push).
+
+## Known limitations and security risks
+See `docs/security.md` §4 for the full list. In short:
+- the Docker daemon runs as root and socket access is root-equivalent; containers share the host kernel; no user namespaces, AppArmor or SELinux in this environment;
+- the seccomp profile is the daemon default and is not itself inspected;
+- the container's output directory has no disk quota;
+- repository code can fake its own pytest results (hidden-test grading is Phase 4);
+- approval records are not authenticated: a local user with access to the run directory can forge a decision (the gate still re-validates the patch and refuses unsafe patches);
+- a human can approve a harmful patch; the gate guarantees only that the exported bytes are exactly the approved bytes;
+- `safe_fs` is POSIX-only (Linux tested; macOS untested; native Windows unsupported, use WSL); Docker Desktop untested;
+- prompt injection through issue text or repository files remains possible; tool restrictions and human review are the controls.
+
+## Phase 2 functionality (approved; still accurate except where Phase 3 changed it)
 - **Agent loop** (`agent/loop.py`, `AgentRunner`). One step = one LLM call. Each step:
   1. checks the wall clock, step, token and cost limits before calling the model;
   2. sends system prompt + conversation + the registry's tool specs through the provider-independent `LLMProvider`;
@@ -42,91 +126,13 @@ Phase 3 has **not** started.
 - **Synthetic fixture and demo**: `tests/fixtures/sample_repo` (clearly labelled synthetic, injected bug) and `configs/replay/agent_demo.json` (hand-written replay script: explore → tests fail → edit → tests pass → submit; `expect` checks make it fail if tool results differ from what it assumes).
 - **CI** now also installs ripgrep, builds the sandbox image, runs the Docker integration tests with `PATCHPILOT_REQUIRE_DOCKER=1` (fail instead of skip), runs the agent demo, and checks the fixture repository is unchanged.
 
-## Files changed in Phase 2
-Created:
-- **Agent:** `src/patchpilot/agent/{__init__,decision,loop,prompts,result}.py`
-- **Tools:** `src/patchpilot/tools/{__init__,base,registry,list_files,read_file,search_code,run_tests,apply_edit,submit_patch}.py`
-- **Sandbox:** `src/patchpilot/sandbox/{__init__,paths,workspace,docker_runner}.py`
-- **Docker:** `docker/sandbox.Dockerfile`, `docker/sandbox-requirements.txt`
-- **Scripts:** `scripts/ensure_docker.sh`, `scripts/build_images.sh`
-- **Configs:** `configs/replay/agent_demo.json`
-- **Fixture (synthetic):** `tests/fixtures/sample_repo/{calculator.py,test_calculator.py,ISSUE.md}`
-- **Tests:** `tests/helpers.py`, `tests/unit/test_{paths,workspace,tools,registry,docker_runner,decision,agent_loop,cli_agent}.py`, `tests/integration/{__init__,test_docker_sandbox}.py`
-
-Modified: `src/patchpilot/config.py` (new limits, `SandboxConfig`), `src/patchpilot/cli.py` (`agent run`), `configs/default.toml`, `pyproject.toml` (fixture exclusions, `docker` marker), `tests/conftest.py` (fixture collection ignore, shared fixtures), `.github/workflows/ci.yml`, `README.md`, `PROJECT_STATUS.md`.
-Deleted: none. Phase 1 behaviour is unchanged (all 114 Phase 1 tests still pass unmodified).
-
-## Tests executed (actual results, 2026-12-10)
-| Command | Result |
-|---|---|
-| `uv run pytest` (with `PATCHPILOT_REQUIRE_DOCKER=1`) | **295 passed, 0 failed, 0 skipped** (114 from Phase 1 + 181 new; includes the 7 real-Docker integration tests) |
-| `uv run ruff check` | All checks passed |
-| `uv run ruff format --check` | 58 files already formatted |
-| `uv run mypy` (strict, `src` + `tests`) | No issues in 55 source files |
-| `uv run patchpilot llm smoke --script configs/replay/smoke.json` | Exit 0 |
-| `uv run patchpilot agent run … --script configs/replay/agent_demo.json` | Exit 0; 7 steps, 7 valid tool calls, 2 real Docker test runs (failed, then passed), `patch_submitted`, `outcome: not_evaluated`, cost `unavailable` (no price for the replay model) |
-| Clean copy of the files to be committed: build image, `uv sync --locked`, every CI step in order, `PATCHPILOT_REQUIRE_DOCKER=1` | All passed; fixture unchanged |
-| Mutation check: 11 bugs injected one at a time (step limit, cost fail-closed, submit stop, tool-call limit, test-run limit, `--network none`, read-only mount, symlink write check, symlink escape check, `..` check, registry allow-list), plus removal of the `.git` search exclusion; after the `AgentDecision` refinement, 3 more (no tool-type check in `bind`, rejected actions treated as valid, only the first of several actions kept) | Each made at least one test fail; restored code passes |
-
-Tests per file:
-| File | Tests |
-|---|---|
-| `test_tools.py` | 64 |
-| `test_anthropic_provider.py` | 29 |
-| `test_agent_loop.py` | 30 |
-| `test_docker_runner.py` | 24 |
-| `test_replay.py` | 23 |
-| `test_config.py` | 17 |
-| `test_paths.py` | 16 |
-| `test_registry.py` | 14 |
-| `test_decision.py` | 11 |
-| `test_llm_types.py` | 14 |
-| `test_workspace.py` | 10 |
-| `test_pricing_and_factory.py` | 10 |
-| `test_retry.py` | 9 |
-| `integration/test_docker_sandbox.py` (real Docker) | 7 |
-| `test_cli.py` | 6 |
-| `test_domain_and_logging.py` | 6 |
-| `test_cli_agent.py` | 5 |
-
-**The GitHub Actions workflow has never run on GitHub** (push blocked). It was validated locally only.
-
-## Implementation decisions and deviations from the Phase 0 design (for review)
-- **`AgentDecision` holds a list of actions, not one.** The design described one rationale and one action per step. After review, the owner asked for a top-level `AgentDecision` with a rationale and a **list** of actions, because the Anthropic API can return several tool calls in one response and requires a result for each. Implemented as requested; each action is validated against its own tool's strict schema rather than a single discriminated union, which gives the same strictness and keeps the six tools' schemas the single source of truth.
-- **Workspace mounted read-only in test containers** (design §9.3 item 5 planned to *evaluate* this in Phase 3). Doing it now is stricter: test code cannot plant symlinks or files in the workspace, which also narrows the path TOCTOU risk. Bytecode and pytest cache writes are disabled to make this work.
-- **`DockerTestRunner` instead of a general `DockerExecutor`.** It can run only pytest, which is narrower than the design's executor. The test command is fixed in code for now; per-task test commands arrive with the task schema in Phase 4.
-- **`search_code` uses `--regexp PATTERN`** instead of `--` before the pattern; both stop a pattern being read as an option.
-- **Repeated identical calls** are refused with an error result (a warning the model sees), and the refusals count toward the consecutive-tool-error limit that terminates the run.
-- **Added error code `environment_error`** (fatal) for a missing Docker image or ripgrep, so infrastructure failures are not blamed on the model.
-- **Patch SHA-256 recorded on submission**, ready for Phase 3's approval-matches-diff check.
-- **`strict: true` tool schemas still not sent to Anthropic.** The registry's own validation is authoritative; whether strict mode fits these schemas needs a live API check.
-
-## Outstanding issues
-- **Never run with a real model.** The agent has only been driven by hand-written replay scripts. The Anthropic adapter has never made a real request (no key was authorised).
-- **CI on GitHub** unverified until the branch is pushed.
-- **No approval-gated export yet**: the CLI only prints the patch (Phase 3).
-
-## Known limitations and security risks
-- **Docker daemon** (see design §9): runs as root, no user-namespace remapping, no AppArmor/SELinux in this environment, shared kernel. Access to the Docker socket is root-equivalent and PatchPilot needs it. On Docker Desktop (macOS/Windows) bind-mount permissions and behaviour differ and have not been tested.
-- **`--cpus` and `--cap-drop`/`no-new-privileges`** are applied but their effects are not separately tested. Network isolation, read-only workspace and root filesystem, memory limit, timeout kill, non-root user and absence of host environment variables **are** tested against real Docker.
-- **Disk use is not capped** for the workspace or the output directory (only `/tmp` is size-limited).
-- **Path TOCTOU**: checks happen before use. Within PatchPilot only `apply_edit` writes the workspace and test containers now mount it read-only, so nothing swaps paths concurrently; Phase 3 adds further hardening.
-- **Host-side tools** (ripgrep, git) read the untrusted workspace on the host. They do not execute repository code (git hooks disabled, no global config, `--no-ext-diff --no-textconv`).
-- **Test results can be spoofed** by repository code (e.g. a `conftest.py` that rewrites outcomes). Phase 2 only reports what pytest says; trustworthy grading with hidden tests in a fresh copy is Phase 4.
-- **JUnit XML** is parsed with the standard library; protection against entity-expansion attacks relies on the bundled expat's built-in limits. The file is size-capped and opened without following symlinks.
-- **Prompt injection**: issue text and repository files can steer the model. The system prompt tells the model to treat them as data, but this is not a guarantee; tool restrictions and human review are the real controls.
-- **Wheel download platform**: `build_images.sh` downloads for `manylinux2014_x86_64`; all five pinned wheels are pure Python, so this also works on ARM hosts, but has only been tested on x86-64.
-- **Cloud session specifics**: in this cloud container Docker must be started with `scripts/ensure_docker.sh --start-daemon`, and image builds cannot use the network through the agent proxy, which is why the build is offline from host-downloaded wheels. Neither is required elsewhere.
-- **Cost figures** are estimates from a manually maintained price table; unknown prices are reported as unavailable.
-- **Limits are initial defaults**, not tuned values.
-
 ## Phase 1 summary (approved)
 Project setup (`src/` layout, uv, Ruff, strict mypy), Pydantic/TOML configuration with secrets only from `ANTHROPIC_API_KEY`, `TerminationReason`/`Outcome`, redacting logging, provider-independent LLM types, retry wrapper, deterministic replay provider, Anthropic adapter (unverified against the live API), pricing, CLI (`version`, `config show`, `llm smoke`), CI workflow.
 
 ## Next phase
-Phase 3, Sandbox and patch workflow (not started; needs explicit approval of Phase 2):
-- security test suite for the sandbox, including the effects of `--cap-drop ALL`/`no-new-privileges` and `--cpus`;
-- further hardening of path handling (e.g. opening files relative to a directory descriptor with `O_NOFOLLOW` to close the TOCTOU gap);
-- container output-size and disk-use controls where practical;
-- approval records and **approval-gated patch export**: export only when an approval exists whose diff SHA-256 matches the current patch; never push or open pull requests;
-- demonstration and test that the original repository is unchanged after a full run with export.
+Phase 4, Evaluation framework (not started; needs explicit approval of Phase 3):
+- benchmark task schema and dataset validation, with recorded provenance and synthetic tasks clearly marked;
+- a small verified initial dataset from permissively licensed Python repositories (D7);
+- hidden-test evaluation in a fresh copy (so a patch cannot grade itself), regression checks, metrics, failure taxonomy;
+- baseline (single-pass) and agent runners, repeated runs, and SQLite result storage.
+Nothing from Phase 3 has to be fixed first.

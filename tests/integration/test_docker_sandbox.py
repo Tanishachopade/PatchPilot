@@ -151,3 +151,134 @@ def test_original_repository_unchanged_after_container_run(
     finally:
         ws.cleanup()
     assert {p.name: p.read_bytes() for p in source_repo.iterdir()} == before
+
+
+# -- Phase 3: the restrictions take effect inside the container -----------------------------
+
+
+def test_container_runs_with_no_privileges(
+    docker_runner: dr.DockerTestRunner, workspace: Workspace
+) -> None:
+    _write_test(
+        workspace,
+        """
+import os
+
+def _status():
+    return dict(l.split(":\\t", 1) for l in open("/proc/self/status").read().splitlines()
+                if ":\\t" in l)
+
+def test_privileges():
+    s = _status()
+    for cap in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
+        assert int(s[cap], 16) == 0, (cap, s[cap])
+    assert s["NoNewPrivs"].strip() == "1"
+    assert s["Seccomp"].strip() == "2"          # filter mode: a seccomp profile is active
+    assert (os.getuid(), os.getgid(), os.geteuid()) == (65534, 65534, 65534)
+
+def test_cannot_gain_root_or_mount():
+    import pytest, subprocess
+    with pytest.raises(PermissionError):
+        os.setuid(0)
+    with pytest.raises(OSError):
+        open("/proc/sys/kernel/hostname", "w").write("x")
+""",
+    )
+    result = docker_runner.run(workspace.root, ["test_probe.py"])
+    assert result.status is dr.TestStatus.PASSED, result.output_tail
+
+
+def test_cpu_and_process_limits_are_applied(workspace: Workspace, docker_available: None) -> None:
+    runner = dr.DockerTestRunner(SandboxConfig(cpus=0.5, pids_limit=64, test_timeout_s=60))
+    _write_test(
+        workspace,
+        """
+import os
+
+def _read(*candidates):
+    for path in candidates:
+        if os.path.exists(path):
+            return open(path).read().split()
+    raise AssertionError(f"none of {candidates} exist")
+
+def test_cpu_quota():
+    v2 = _read("/sys/fs/cgroup/cpu.max") if os.path.exists("/sys/fs/cgroup/cpu.max") else None
+    if v2:
+        quota, period = int(v2[0]), int(v2[1])
+    else:
+        quota = int(_read("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")[0])
+        period = int(_read("/sys/fs/cgroup/cpu/cpu.cfs_period_us")[0])
+    assert quota / period == 0.5
+
+def test_pids_max():
+    assert _read("/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids/pids.max") == ["64"]
+
+def test_fork_bomb_is_stopped():
+    import subprocess, sys
+    children = []
+    try:
+        for _ in range(200):
+            children.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]))
+    except OSError:
+        pass
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
+    assert len(children) < 64
+""",
+    )
+    result = runner.run(workspace.root, ["test_probe.py"])
+    assert result.status is dr.TestStatus.PASSED, result.output_tail
+    assert result.counts is not None and result.counts.passed == 3
+
+
+def test_tmp_is_noexec_and_size_limited(
+    docker_runner: dr.DockerTestRunner, workspace: Workspace
+) -> None:
+    _write_test(
+        workspace,
+        """
+import os, subprocess, pytest
+
+def test_tmp_noexec():
+    with open("/tmp/run.sh", "w") as f:
+        f.write("#!/bin/sh\\necho hi\\n")
+    os.chmod("/tmp/run.sh", 0o755)
+    with pytest.raises(PermissionError):
+        subprocess.run(["/tmp/run.sh"])
+
+def test_tmp_size_limit():
+    chunk = b"x" * (1024 * 1024)
+    with pytest.raises(OSError):
+        with open("/tmp/fill", "wb") as f:
+            for _ in range(200):
+                f.write(chunk)
+                f.flush()
+""",
+    )
+    result = docker_runner.run(workspace.root, ["test_probe.py"])
+    assert result.status is dr.TestStatus.PASSED, result.output_tail
+
+
+def test_host_cgroup_paths_are_hidden(
+    docker_runner: dr.DockerTestRunner, workspace: Workspace
+) -> None:
+    _write_test(
+        workspace,
+        """
+def test_cgroup_namespace():
+    for line in open("/proc/self/cgroup").read().splitlines():
+        assert line.rsplit(":", 1)[1] == "/", line
+""",
+    )
+    result = docker_runner.run(workspace.root, ["test_probe.py"])
+    assert result.status is dr.TestStatus.PASSED, result.output_tail
+
+
+def test_output_is_streamed_without_daemon_logs(
+    docker_runner: dr.DockerTestRunner, workspace: Workspace
+) -> None:
+    result = docker_runner.run(workspace.root, [])
+    assert result.status is dr.TestStatus.FAILED
+    assert "assert -1 == 5" in result.output_tail  # captured although --log-driver none
