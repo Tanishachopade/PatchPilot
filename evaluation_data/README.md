@@ -19,9 +19,9 @@ snapshot, the `pass_to_pass` tests pass, and the reference fix makes all of them
 | `syn-textkit-truncate-002` | heldout | the ellipsis is added after `width` characters, exceeding the width |
 | `syn-stats-median-005` | heldout | wrong median for even-length input |
 
-**License:** original content written for this repository, covered by the same
-terms as the rest of the repository. The repository has no `LICENSE` file yet;
-the owner should choose one.
+**License:** original content written for this repository, licensed under the
+MIT License (Copyright (c) 2026 PatchPilot contributors; see [`LICENSE`](../LICENSE)).
+Every task's `license` field states this.
 
 **Held-out tasks** (`split = "heldout"`) are for final measurements only; the
 evaluation runner refuses them unless an experiment sets `allow_heldout = true`.
@@ -32,4 +32,6 @@ None yet. A historical task must record its repository URL, the exact commit
 before the fix, the issue URL, the fix commit URL, the license (SPDX ID and URL),
 who verified it and when (`HistoricalProvenance` in
 `src/patchpilot/evaluation/task.py`). Only permissively licensed projects whose
-license allows redistributing the snapshot should be used.
+license allows redistributing the snapshot (and is compatible with MIT) should
+be used; such a snapshot keeps its upstream license, which its `license` field
+must name, rather than MIT.

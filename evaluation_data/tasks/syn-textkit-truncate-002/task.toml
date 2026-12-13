@@ -2,7 +2,7 @@ schema_version = 1
 id = "syn-textkit-truncate-002"
 title = "truncate returns text longer than the requested width"
 split = "heldout"
-license = "Original synthetic content written for the PatchPilot repository; it is covered by the same terms as the rest of the repository (no LICENSE file has been added yet)."
+license = "MIT. Original synthetic content written for the PatchPilot repository; licensed under the MIT License, Copyright (c) 2026 PatchPilot contributors (see LICENSE at the repository root)."
 
 [provenance]
 # SYNTHETIC: not a real issue from any project.

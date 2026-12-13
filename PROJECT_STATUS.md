@@ -71,7 +71,7 @@ Bugs found by the new tests and fixed:
 - **Synthetic dataset only.** Sourcing historical issues needs web access to verify provenance and licenses, which this environment does not have for arbitrary sites; I did not invent any. The schema and validation for historical tasks are implemented and tested.
 - **`eval label` adds, never replaces**, automatic observations.
 - **Experiment runs are sequential.**
-- **No license file.** Synthetic task content is described as covered by the repository's terms, but the repository has no `LICENSE` yet — the owner should choose one.
+- **Project license: MIT (finalized by the project owner).** `LICENSE` at the repository root (Copyright (c) 2026 PatchPilot contributors); `pyproject.toml` declares `license = "MIT"`. The synthetic benchmark tasks are MIT-licensed and every `task.toml` says so; a future historical task keeps its upstream license (`docs/evaluation.md` §3).
 
 ## Outstanding issues
 - **No real-model evaluation has been run** (no API key authorised); every result so far is from scripted replay runs and measures nothing about model capability.
@@ -79,7 +79,7 @@ Bugs found by the new tests and fixed:
 - The Phase 4 CI steps have not run on GitHub (not pushed, as instructed).
 
 ## Known limitations and risks (Phase 4)
-- Patched code runs in the same process as pytest during grading; a deliberately malicious patch could tamper with pytest or the JUnit report. Mitigations: protected config files, restored test files, hidden tests written last, Docker isolation, human approval before export.
+- Patched code runs in the same process as pytest during grading; a deliberately malicious patch could tamper with pytest or the JUnit report. Mitigations for grading integrity: protected config files, restored test files, hidden tests written last, and Docker isolation. These reduce risk but do not eliminate it. Human approval is a separate safeguard for patch export, not grading integrity.
 - `relevant_code_not_found` vs `incorrect_code_change` assumes the reference fix's files are the right place to fix the bug.
 - Grading judges only the listed tests; `expected.behavior` is for humans.
 - With 3 dev tasks, one task moves the resolution rate by 33 points; results must be reported with counts.

@@ -92,7 +92,7 @@ schema_version = 1
 id = "syn-example-006"            # must equal the directory name
 title = "..."
 split = "dev"                     # "dev" (for development) or "heldout" (final runs only)
-license = "..."
+license = "..."                   # the license of this task's content (see below)
 
 [provenance]                      # one of two kinds:
 kind = "synthetic"                # written for PatchPilot; NOT a real issue
@@ -120,6 +120,17 @@ pass_to_pass = ["tests/test_example.py::test_ok"]   # pass before and after (reg
 behavior = "what correct code does"
 ```
 
+**Licensing.** PatchPilot is released under the MIT License (`LICENSE` at the
+repository root, Copyright (c) 2026 PatchPilot contributors).
+- A **synthetic** task is original content written for this repository, so it is
+  MIT-licensed like the rest of the repository. Its `license` field says so
+  (`"MIT. Original synthetic content ..."`), and all current tasks use that text.
+- A **historical** task's `repo/` snapshot (and any upstream test or fix code)
+  stays under its **upstream** license, not MIT. Its `license` field and its
+  `license_spdx`/`license_url` provenance fields must name that upstream license.
+  Use only projects whose license is MIT-compatible and allows redistributing
+  the snapshot, and keep the upstream copyright and license notice with it.
+
 `load_task` rejects, with every problem listed at once:
 - unknown or missing fields, a bad ID, an ID that differs from the directory;
 - an empty, missing or over-long `issue.md`;
@@ -132,8 +143,10 @@ behavior = "what correct code does"
 
 **Adding a task:**
 1. Create the directory and files above. For a real issue, fill in every
-   historical provenance field from the upstream project and check the license
-   allows redistribution. Never invent a URL, commit, license or issue.
+   historical provenance field from the upstream project, check that its license
+   allows redistribution and is compatible with MIT, and set `license` to the
+   upstream license (not MIT). For a synthetic task, use the MIT text the existing
+   tasks use. Never invent a URL, commit, license or issue.
 2. Run the static check:
    ```bash
    uv run patchpilot eval validate

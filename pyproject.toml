@@ -3,6 +3,7 @@ name = "patchpilot"
 version = "0.1.0"
 description = "An evaluated and observable AI agent for resolving GitHub issues with controlled tools, test feedback and human approval."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "anthropic>=2.18,<3",
