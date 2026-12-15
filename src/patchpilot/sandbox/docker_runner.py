@@ -48,6 +48,8 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict, NonNegativeInt
 
 from patchpilot.config import SandboxConfig
+from patchpilot.observability.attributes import test_result_attributes
+from patchpilot.observability.tracing import span
 
 logger = logging.getLogger(__name__)
 
@@ -284,6 +286,20 @@ class DockerTestRunner:
         self._preflight_done = True
 
     def run(self, workspace: Path, targets: Sequence[str]) -> TestRunResult:
+        with span(
+            "patchpilot.tests.run",
+            {
+                "patchpilot.tests.targets": len(targets),
+                "patchpilot.sandbox.image": self._config.image,
+            },
+        ) as test_span:
+            result = self._run(workspace, targets)
+            test_span.set(test_result_attributes(result))
+            if result.status in (TestStatus.ERROR, TestStatus.TIMEOUT):
+                test_span.fail(result.status.value, result.note or None)
+            return result
+
+    def _run(self, workspace: Path, targets: Sequence[str]) -> TestRunResult:
         self._preflight()
         # The writable output dir sits inside a private (0700) parent, so other local
         # users cannot plant files in it even though the dir itself must be writable

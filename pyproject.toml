@@ -7,6 +7,8 @@ license = "MIT"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "anthropic>=2.18,<3",
+    "opentelemetry-api>=1.30",
+    "opentelemetry-sdk>=1.30",
     "pydantic>=2.12,<3",
     "typer>=0.15",
 ]

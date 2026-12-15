@@ -30,6 +30,8 @@ from patchpilot.llm.base import LLMProvider
 from patchpilot.llm.errors import LLMError
 from patchpilot.llm.pricing import PriceTable, estimate_cost_usd
 from patchpilot.llm.types import LLMRequest, Message, StopReason, TextBlock
+from patchpilot.observability.attributes import agent_result_attributes, llm_response_attributes
+from patchpilot.observability.tracing import span
 from patchpilot.sandbox.paths import PathViolation
 from patchpilot.sandbox.safe_fs import FileTooLargeError, NotRegularFileError, read_regular_file
 from patchpilot.tools.apply_edit import ApplyEditInput
@@ -156,6 +158,21 @@ class BaselineRunner:
         self._registry = build_registry({"apply_edit", "submit_patch"})
 
     def run(self, task_id: str, issue: str, ctx: ToolContext) -> AgentResult:
+        with span(
+            "patchpilot.baseline.run",
+            {
+                "patchpilot.task_id": task_id,
+                "patchpilot.llm.provider": self._provider.name,
+                "patchpilot.prompt_version": BASELINE_PROMPT_VERSION,
+            },
+        ) as run_span:
+            result = self._run(task_id, issue, ctx)
+            run_span.set({"patchpilot.run_id": result.run_id, **agent_result_attributes(result)})
+            if result.termination_reason is TerminationReason.MODEL_ERROR:
+                run_span.fail(result.termination_reason.value, result.termination_detail)
+            return result
+
+    def _run(self, task_id: str, issue: str, ctx: ToolContext) -> AgentResult:
         started = self._clock()
         metrics = AgentMetrics()
         steps: list[StepRecord] = []
@@ -186,10 +203,19 @@ class BaselineRunner:
             )
 
         call_started = self._clock()
-        try:
-            response = self._provider.complete(request)
-        except LLMError as exc:
-            return finish(TerminationReason.MODEL_ERROR, f"{exc.error_type}: {exc}", None)
+        with span(
+            "patchpilot.llm.request", {"patchpilot.llm.provider": self._provider.name}
+        ) as llm_span:
+            try:
+                response = self._provider.complete(request)
+            except LLMError as exc:
+                llm_span.fail(exc.error_type, f"{exc.error_type}: {exc}")
+                return finish(TerminationReason.MODEL_ERROR, f"{exc.error_type}: {exc}", None)
+            llm_span.set(
+                llm_response_attributes(
+                    response, estimate_cost_usd(response.usage, response.model, self._prices)
+                )
+            )
         latency = round(self._clock() - call_started, 6)
         metrics.steps = 1
         usage = response.usage

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pydantic import Field
 
+from patchpilot.observability.tracing import span
 from patchpilot.sandbox.patch import PatchPolicyError, ValidatedPatch, validate_patch
 from patchpilot.sandbox.paths import PathViolation, resolve_inside
 from patchpilot.sandbox.workspace import Workspace, WorkspaceError
@@ -42,6 +43,20 @@ class SubmitPatchTool(Tool[SubmitPatchInput, SubmitPatchOutput]):
     input_model = SubmitPatchInput
 
     def run(self, args: SubmitPatchInput, ctx: ToolContext) -> SubmitPatchOutput:
+        # Patch text is never traced: only its fingerprint and size.
+        with span("patchpilot.patch.submit") as patch_span:
+            output = self._submit(args, ctx)
+            patch_span.set(
+                {
+                    "patchpilot.patch.sha256": output.patch_sha256,
+                    "patchpilot.patch.files_changed": len(output.files_changed),
+                    "patchpilot.patch.insertions": output.insertions,
+                    "patchpilot.patch.deletions": output.deletions,
+                }
+            )
+            return output
+
+    def _submit(self, args: SubmitPatchInput, ctx: ToolContext) -> SubmitPatchOutput:
         try:
             stats = ctx.workspace.diff_stats()
             if not stats.files_changed:

@@ -36,6 +36,7 @@ from patchpilot.config import (
     ConfigError,
     PatchPilotConfig,
     get_anthropic_api_key,
+    known_secrets,
     load_config,
 )
 from patchpilot.domain import TerminationReason
@@ -54,6 +55,7 @@ from patchpilot.llm.types import (
     ToolResultBlock,
 )
 from patchpilot.log import configure_logging
+from patchpilot.observability.tracing import tracing_session
 from patchpilot.review.gate import approve, export_patch, reject, review_state
 from patchpilot.review.store import ReviewError, RunStore
 from patchpilot.sandbox.docker_runner import DockerTestRunner
@@ -257,42 +259,43 @@ def agent_run(
             }
         )
     configure_logging(cfg.logging.level)
-    try:
-        issue = issue_file.read_text(encoding="utf-8")
-        task = AgentTask(task_id=task_id, issue=issue)
-        provider = create_provider(cfg.llm)
-    except (OSError, ValueError, ConfigError, LLMError) as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=2) from exc
-    table = load_price_table(pricing) if pricing.exists() else PriceTable()
-    try:
-        workspace = Workspace.create(repo)
-    except (OSError, WorkspaceError) as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=2) from exc
-    try:
-        typer.echo(f"provider: {provider.name} | working copy: {workspace.root}")
-        ctx = ToolContext(
-            workspace=workspace,
-            test_runner=DockerTestRunner(cfg.sandbox),
-            rg_binary=shutil.which("rg"),
-        )
-        runner = AgentRunner(provider, build_registry(), cfg.agent, price_table=table)
-        result = runner.run(task, ctx)
-        _print_agent_result(result)
-        if json_out is not None:
-            json_out.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-        if save_dir is not None and result.submission is not None:
-            store = RunStore.save(save_dir, result, repo, datetime.now(UTC))
-            typer.echo(f"saved for review: {store.directory}")
-            typer.echo(f"next: patchpilot review show {store.directory}")
-    finally:
-        if keep_workspace:
-            typer.echo(f"working copy kept at: {workspace.root}")
-        else:
-            workspace.cleanup()
-    if result.termination_reason is not TerminationReason.PATCH_SUBMITTED:
-        raise typer.Exit(code=1)
+    with tracing_session(cfg.telemetry, secrets=known_secrets()):
+        try:
+            issue = issue_file.read_text(encoding="utf-8")
+            task = AgentTask(task_id=task_id, issue=issue)
+            provider = create_provider(cfg.llm)
+        except (OSError, ValueError, ConfigError, LLMError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        table = load_price_table(pricing) if pricing.exists() else PriceTable()
+        try:
+            workspace = Workspace.create(repo)
+        except (OSError, WorkspaceError) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        try:
+            typer.echo(f"provider: {provider.name} | working copy: {workspace.root}")
+            ctx = ToolContext(
+                workspace=workspace,
+                test_runner=DockerTestRunner(cfg.sandbox),
+                rg_binary=shutil.which("rg"),
+            )
+            runner = AgentRunner(provider, build_registry(), cfg.agent, price_table=table)
+            result = runner.run(task, ctx)
+            _print_agent_result(result)
+            if json_out is not None:
+                json_out.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+            if save_dir is not None and result.submission is not None:
+                store = RunStore.save(save_dir, result, repo, datetime.now(UTC))
+                typer.echo(f"saved for review: {store.directory}")
+                typer.echo(f"next: patchpilot review show {store.directory}")
+        finally:
+            if keep_workspace:
+                typer.echo(f"working copy kept at: {workspace.root}")
+            else:
+                workspace.cleanup()
+        if result.termination_reason is not TerminationReason.PATCH_SUBMITTED:
+            raise typer.Exit(code=1)
 
 
 RunDirArg = Annotated[Path, typer.Argument(help="Run directory created by 'agent run --save-dir'.")]

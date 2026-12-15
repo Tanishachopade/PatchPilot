@@ -53,6 +53,8 @@ from patchpilot.llm.types import (
     TextBlock,
     ToolResultBlock,
 )
+from patchpilot.observability.attributes import agent_result_attributes, llm_response_attributes
+from patchpilot.observability.tracing import current_span, span
 from patchpilot.tools.base import ToolContext
 from patchpilot.tools.registry import ToolRegistry
 
@@ -71,11 +73,17 @@ class _RunState:
     consecutive_tool_errors: int = 0
     last_call_key: str | None = None
     identical_count: int = 0
+    call_started: float = 0.0
 
     def stop(self, reason: TerminationReason, detail: str) -> None:
         if self.termination is None:  # the first reason wins
             self.termination = reason
             self.detail = detail
+            # Marks where in the trace (run or step span) the run was stopped.
+            current_span().event(
+                "patchpilot.agent.terminated",
+                {"patchpilot.termination_reason": reason.value, "patchpilot.detail": detail},
+            )
 
 
 class AgentRunner:
@@ -101,6 +109,29 @@ class AgentRunner:
         self._clock = clock
 
     def run(self, task: AgentTask, ctx: ToolContext) -> AgentResult:
+        run_id = uuid.uuid4().hex
+        limits = self._limits
+        with span(
+            "patchpilot.agent.run",
+            {
+                "patchpilot.run_id": run_id,
+                "patchpilot.task_id": task.task_id,
+                "patchpilot.llm.provider": self._provider.name,
+                "patchpilot.prompt_version": self._prompt_version,
+                "patchpilot.tools.enabled": [s.name for s in self._registry.specs()],
+                "patchpilot.limits.max_steps": limits.max_steps,
+                "patchpilot.limits.max_tool_calls": limits.max_tool_calls,
+                "patchpilot.limits.max_test_runs": limits.max_test_runs,
+                "patchpilot.limits.max_wall_seconds": limits.max_wall_seconds,
+            },
+        ) as run_span:
+            result = self._run(run_id, task, ctx)
+            run_span.set(agent_result_attributes(result))
+            if result.termination_reason in _FAILED_TERMINATIONS:
+                run_span.fail(result.termination_reason.value, result.termination_detail)
+            return result
+
+    def _run(self, run_id: str, task: AgentTask, ctx: ToolContext) -> AgentResult:
         state = _RunState(started=self._clock())
         messages = [
             Message(role="user", content=[TextBlock(text=initial_user_message(task.issue))])
@@ -113,39 +144,40 @@ class AgentRunner:
             if state.termination is not None:
                 break
             request = LLMRequest(system=self._system_prompt, messages=messages, tools=tool_specs)
-            call_started = self._clock()
-            try:
-                response = self._provider.complete(request)
-            except LLMError as exc:
-                state.stop(TerminationReason.MODEL_ERROR, f"{exc.error_type}: {exc}")
-                break
-            latency = round(self._clock() - call_started, 6)
-            decision = decide(response, self._registry)
-            step = self._record_response(state, response, decision, latency)
-            messages.append(response.as_assistant_message())
-
-            if response.stop_reason is StopReason.REFUSAL:
-                state.stop(TerminationReason.MODEL_ERROR, "The model refused the request")
-                break
-            if not decision.has_actions:
-                self._handle_missing_tool_call(state)
-                messages.append(
-                    Message(role="user", content=[TextBlock(text=NO_TOOL_CALL_REMINDER)])
-                )
-                continue
-
-            results: list[ToolResultBlock] = []
-            for action in decision.actions:
-                results.append(self._handle_action(action, ctx, state, step))
-                if state.termination is not None:
+            with span(
+                "patchpilot.agent.step", {"patchpilot.step": state.metrics.steps + 1}
+            ) as step_span:
+                response = self._complete(request, state)
+                if response is None:
                     break
-            messages.append(Message(role="user", content=list(results)))
+                latency = round(self._clock() - state.call_started, 6)
+                decision = decide(response, self._registry)
+                step = self._record_response(state, response, decision, latency)
+                messages.append(response.as_assistant_message())
+                step_span.set(_decision_attributes(decision))
+
+                if response.stop_reason is StopReason.REFUSAL:
+                    state.stop(TerminationReason.MODEL_ERROR, "The model refused the request")
+                    break
+                if not decision.has_actions:
+                    self._handle_missing_tool_call(state)
+                    messages.append(
+                        Message(role="user", content=[TextBlock(text=NO_TOOL_CALL_REMINDER)])
+                    )
+                    continue
+
+                results: list[ToolResultBlock] = []
+                for action in decision.actions:
+                    results.append(self._handle_action(action, ctx, state, step))
+                    if state.termination is not None:
+                        break
+                messages.append(Message(role="user", content=list(results)))
 
         assert state.termination is not None
         state.metrics.wall_time_s = round(self._clock() - state.started, 3)
         logger.info("Agent run finished: %s (%s)", state.termination.value, state.detail)
         return AgentResult(
-            run_id=uuid.uuid4().hex,
+            run_id=run_id,
             task_id=task.task_id,
             provider=self._provider.name,
             model=state.model,
@@ -156,6 +188,22 @@ class AgentRunner:
             steps=state.steps,
             submission=ctx.submission,
         )
+
+    def _complete(self, request: LLMRequest, state: _RunState) -> LLMResponse | None:
+        """One LLM request, traced. Returns None (and stops the run) on a provider error."""
+        with span(
+            "patchpilot.llm.request", {"patchpilot.llm.provider": self._provider.name}
+        ) as llm_span:
+            state.call_started = self._clock()
+            try:
+                response = self._provider.complete(request)
+            except LLMError as exc:
+                llm_span.fail(exc.error_type, f"{exc.error_type}: {exc}")
+                state.stop(TerminationReason.MODEL_ERROR, f"{exc.error_type}: {exc}")
+                return None
+            cost = estimate_cost_usd(response.usage, response.model, self._prices)
+            llm_span.set(llm_response_attributes(response, cost))
+            return response
 
     # -- limits -------------------------------------------------------------------------
 
@@ -251,6 +299,10 @@ class AgentRunner:
         )
 
         def refuse(reason: TerminationReason, detail: str) -> ToolResultBlock:
+            current_span().event(
+                "patchpilot.tool.refused",
+                {"patchpilot.tool.name": action.tool, "patchpilot.reason": reason.value},
+            )
             state.stop(reason, detail)
             step.tool_calls.append(
                 ToolCallRecord(
@@ -275,6 +327,10 @@ class AgentRunner:
             )
 
         if isinstance(action, RejectedAction):
+            current_span().event(
+                "patchpilot.tool.rejected",
+                {"patchpilot.tool.name": action.tool, "error.type": action.code},
+            )
             m.invalid_tool_calls += 1
             state.consecutive_invalid += 1
             step.tool_calls.append(
@@ -304,6 +360,10 @@ class AgentRunner:
             message = (
                 f"Refused: this exact call was made {state.identical_count} times in a "
                 "row. Try a different approach."
+            )
+            current_span().event(
+                "patchpilot.tool.rejected",
+                {"patchpilot.tool.name": action.tool, "error.type": "repeated_call"},
             )
             m.tool_errors += 1
             self._count_tool_error(state, fatal=False)
@@ -379,6 +439,22 @@ class AgentRunner:
                 TerminationReason.TOOL_ERROR,
                 f"{state.consecutive_tool_errors} consecutive tool errors",
             )
+
+
+# Terminations that mean the run itself failed (marked as errors in trace viewers).
+# Limits being reached is an expected way for a run to end, not an error.
+_FAILED_TERMINATIONS = frozenset({TerminationReason.MODEL_ERROR, TerminationReason.TOOL_ERROR})
+
+
+def _decision_attributes(decision: AgentDecision) -> dict[str, list[str] | int]:
+    # Tool names only: the model's arguments and rationale are never recorded.
+    return {
+        "patchpilot.decision.actions": len(decision.actions),
+        "patchpilot.decision.rejected": sum(
+            isinstance(a, RejectedAction) for a in decision.actions
+        ),
+        "patchpilot.decision.tools": [a.tool for a in decision.actions],
+    }
 
 
 def _error_block(call_id: str, code: str, message: str) -> ToolResultBlock:

@@ -25,6 +25,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from patchpilot.evaluation.task import LoadedTask, junit_key
+from patchpilot.observability.tracing import span
 from patchpilot.sandbox.docker_runner import TestRunner, TestRunnerError, TestStatus
 from patchpilot.sandbox.patch import PatchPolicyError, validate_patch
 from patchpilot.sandbox.paths import PathViolation, resolve_inside
@@ -121,6 +122,27 @@ def grade(
     clock: Callable[[], float] = time.monotonic,
 ) -> GradeResult:
     """Grade `patch` (None = no patch was produced) against the task's hidden tests."""
+    # Only the verdict is traced; hidden test names and output stay in the grade record.
+    with span("patchpilot.eval.grade", {"patchpilot.task_id": task.id}) as grade_span:
+        result = _grade(task, patch, runner, clock)
+        grade_span.set(
+            {
+                "patchpilot.grade.stage": result.stage,
+                "patchpilot.grade.patch_valid": result.patch_valid,
+                "patchpilot.grade.resolved": result.resolved,
+                # The rest exist only when the hidden tests actually ran.
+                "patchpilot.grade.regression": result.regression,
+                "patchpilot.grade.hidden_passed": result.hidden_passed,
+                "patchpilot.grade.hidden_total": result.hidden_total if result.tests_ran else None,
+                "patchpilot.grade.duration_s": result.duration_s if result.tests_ran else None,
+            }
+        )
+        return result
+
+
+def _grade(
+    task: LoadedTask, patch: str | None, runner: TestRunner, clock: Callable[[], float]
+) -> GradeResult:
     started = clock()
     if patch is None:
         return GradeResult(stage="no_patch", detail="No patch was submitted")

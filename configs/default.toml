@@ -45,3 +45,11 @@ docker_binary = "docker"
 
 [logging]
 level = "INFO"
+
+[telemetry]
+# OpenTelemetry tracing. When disabled, instrumentation does nothing. Spans carry
+# identifiers, counts, durations and statuses only: never prompts, issue text,
+# file contents, tool arguments or patch text. See docs/observability.md.
+enabled = false
+exporter = "console"   # finished spans as JSON on stderr
+service_name = "patchpilot"

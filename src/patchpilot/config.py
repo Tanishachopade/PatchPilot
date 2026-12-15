@@ -106,11 +106,22 @@ class LoggingConfig(_StrictModel):
     level: LogLevel = "INFO"
 
 
+class TelemetryConfig(_StrictModel):
+    """OpenTelemetry tracing. Off by default; when off, instrumentation is a no-op."""
+
+    enabled: bool = False
+    # "console" writes finished spans as JSON to stderr. OTLP export (for Jaeger)
+    # is added in Phase 5 Stage 5B.
+    exporter: Literal["console"] = "console"
+    service_name: str = Field(default="patchpilot", min_length=1, max_length=100)
+
+
 class PatchPilotConfig(_StrictModel):
     llm: LLMConfig = LLMConfig()
     agent: AgentLimits = AgentLimits()
     sandbox: SandboxConfig = SandboxConfig()
     logging: LoggingConfig = LoggingConfig()
+    telemetry: TelemetryConfig = TelemetryConfig()
 
 
 def load_config(path: Path | None = None) -> PatchPilotConfig:
@@ -135,3 +146,9 @@ def get_anthropic_api_key(env: Mapping[str, str] | None = None) -> SecretStr | N
     source = os.environ if env is None else env
     value = source.get(ANTHROPIC_API_KEY_ENV, "").strip()
     return SecretStr(value) if value else None
+
+
+def known_secrets(env: Mapping[str, str] | None = None) -> list[str]:
+    """Secret values to redact from logs and spans, besides key-shaped strings."""
+    key = get_anthropic_api_key(env)
+    return [key.get_secret_value()] if key is not None else []

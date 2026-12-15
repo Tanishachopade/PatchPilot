@@ -16,7 +16,7 @@ from typing import Annotated
 
 import typer
 
-from patchpilot.config import ConfigError, load_config
+from patchpilot.config import ConfigError, known_secrets, load_config
 from patchpilot.evaluation.experiment import (
     EvaluationRunner,
     ExperimentConfigError,
@@ -30,6 +30,7 @@ from patchpilot.evaluation.metrics import GroupSummary, Rate, Stat, aggregate
 from patchpilot.evaluation.store import ResultStore, StoreError
 from patchpilot.evaluation.task import DatasetError, load_dataset
 from patchpilot.log import configure_logging
+from patchpilot.observability.tracing import tracing_session
 from patchpilot.sandbox.docker_runner import TestRunnerError
 
 DEFAULT_DB = Path("results/evaluations.sqlite3")
@@ -121,8 +122,9 @@ def run(
             )
 
         try:
-            runner = EvaluationRunner(experiment, store, on_run=progress)
-            experiment_id = runner.run()
+            with tracing_session(base.telemetry, secrets=known_secrets()):
+                runner = EvaluationRunner(experiment, store, on_run=progress)
+                experiment_id = runner.run()
         except (ExperimentConfigError, DatasetError) as exc:
             raise _fail(str(exc)) from exc
         typer.echo(f"experiment: {experiment_id}")

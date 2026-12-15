@@ -45,6 +45,7 @@ from patchpilot.evaluation.task import LoadedTask, load_dataset
 from patchpilot.llm.base import LLMProvider
 from patchpilot.llm.factory import create_provider
 from patchpilot.llm.pricing import PriceTable
+from patchpilot.observability.tracing import span
 from patchpilot.sandbox.docker_runner import DockerTestRunner, TestRunner
 from patchpilot.sandbox.patch import validate_patch
 from patchpilot.sandbox.workspace import Workspace
@@ -240,13 +241,23 @@ class EvaluationRunner:
         )
         logger.info("Experiment %s: %d runs planned", experiment_id, len(plans))
         status = "interrupted"
-        try:
-            for plan in plans:
-                self._run_one(experiment_id, plan, by_id[plan.task_id], agent_runner,
-                              grading_runner)  # fmt: skip
-            status = "completed"
-        finally:
-            self._store.finish_experiment(experiment_id, status, self._now())
+        with span(
+            "patchpilot.eval.experiment",
+            {
+                "patchpilot.eval.experiment_id": experiment_id,
+                "patchpilot.eval.experiment_name": self._config.name,
+                "patchpilot.eval.planned_runs": len(plans),
+                "patchpilot.eval.tasks": len(tasks),
+            },
+        ) as experiment_span:
+            try:
+                for plan in plans:
+                    self._run_one(experiment_id, plan, by_id[plan.task_id], agent_runner,
+                                  grading_runner)  # fmt: skip
+                status = "completed"
+            finally:
+                experiment_span.set({"patchpilot.eval.status": status})
+                self._store.finish_experiment(experiment_id, status, self._now())
         return experiment_id
 
     # -- one run -------------------------------------------------------------------------
@@ -268,19 +279,35 @@ class EvaluationRunner:
             system=plan.system, variant=variant.name, repeat_index=plan.repeat_index,
             run_config=run_config, at=self._now(),
         )  # fmt: skip
-        try:
-            finished = self._execute(task, plan, variant, agent_runner, grading_runner)
-        except Exception as exc:  # an infrastructure problem, not a system failure
-            logger.exception("Run %s (%s/%s) failed", run_id, task.id, plan.system)
-            self._store.fail_run(run_id, f"{type(exc).__name__}: {exc}", self._now())
-            outcome = "error"
-        # Ctrl-C (KeyboardInterrupt) is not caught: the row stays 'running' and
-        # reports show it as incomplete, never as a result.
-        else:
-            self._store.finish_run(run_id, finished, self._now())
-            outcome = "error" if finished.error else (
-                "resolved" if finished.metrics.resolved else "unresolved"
-            )  # fmt: skip
+        with span(
+            "patchpilot.eval.run",
+            {
+                "patchpilot.eval.run_id": run_id,
+                "patchpilot.eval.experiment_id": experiment_id,
+                "patchpilot.task_id": task.id,
+                "patchpilot.eval.system": plan.system,
+                "patchpilot.eval.variant": variant.name,
+                "patchpilot.eval.repeat_index": plan.repeat_index,
+            },
+        ) as run_span:
+            try:
+                finished = self._execute(task, plan, variant, agent_runner, grading_runner)
+            except Exception as exc:  # an infrastructure problem, not a system failure
+                logger.exception("Run %s (%s/%s) failed", run_id, task.id, plan.system)
+                self._store.fail_run(run_id, f"{type(exc).__name__}: {exc}", self._now())
+                run_span.record_exception(exc)
+                outcome = "error"
+            # Ctrl-C (KeyboardInterrupt) is not caught: the row stays 'running' and
+            # reports show it as incomplete, never as a result.
+            else:
+                self._store.finish_run(run_id, finished, self._now())
+                outcome = "error" if finished.error else (
+                    "resolved" if finished.metrics.resolved else "unresolved"
+                )  # fmt: skip
+                run_span.set({"patchpilot.eval.primary_failure": finished.primary_failure})
+                if finished.error:
+                    run_span.fail("environment_failure", finished.error)
+            run_span.set({"patchpilot.eval.outcome": outcome})
         if self._on_run is not None:
             self._on_run(plan, outcome)
 

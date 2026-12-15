@@ -19,6 +19,7 @@ from patchpilot.config import RetryConfig
 from patchpilot.llm.base import LLMProvider
 from patchpilot.llm.errors import RetriesExhaustedError, RetryableLLMError
 from patchpilot.llm.types import LLMRequest, LLMResponse
+from patchpilot.observability.tracing import current_span, span
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +59,14 @@ class RetryingProvider:
         attempt = 1
         while True:
             try:
-                response = self._inner.complete(request)
+                with span("patchpilot.llm.attempt", {"patchpilot.llm.attempt": attempt}):
+                    response = self._inner.complete(request)
             except RetryableLLMError as exc:
                 if attempt > self._policy.max_retries:
+                    current_span().event(
+                        "patchpilot.llm.retries_exhausted",
+                        {"patchpilot.llm.attempts": attempt, "error.type": exc.error_type},
+                    )
                     raise RetriesExhaustedError(attempt, exc) from exc
                 delay = backoff_delay(attempt, self._policy, self._rng)
                 if exc.retry_after_s is not None:
@@ -72,6 +78,14 @@ class RetryingProvider:
                     attempt,
                     self._policy.max_retries + 1,
                     delay,
+                )
+                current_span().event(
+                    "patchpilot.llm.retry",
+                    {
+                        "patchpilot.llm.attempt": attempt,
+                        "error.type": exc.error_type,
+                        "patchpilot.llm.retry_delay_s": round(delay, 3),
+                    },
                 )
                 self._sleep(delay)
                 attempt += 1

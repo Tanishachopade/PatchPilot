@@ -163,3 +163,37 @@ def test_anthropic_provider_without_key_is_refused(tmp_path: Path) -> None:
     )
     assert result.exit_code == 2
     assert "ANTHROPIC_API_KEY" in result.output
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_agent_run_traces_only_when_enabled(
+    source_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from patchpilot.observability import tracing
+
+    exporter = InMemorySpanExporter()
+    real = tracing.configure_tracing
+    monkeypatch.setattr(
+        tracing,
+        "configure_tracing",
+        lambda cfg, secrets=(): real(cfg, exporter=exporter, secrets=secrets),
+    )
+    config = tmp_path / "patchpilot.toml"
+    config.write_text(f"[telemetry]\nenabled = {str(enabled).lower()}\n")
+    out = tmp_path / "result.json"
+    result = runner.invoke(
+        cli.app,
+        ["agent", "run", "--repo", str(source_repo), "--issue-file",
+         str(SAMPLE_REPO / "ISSUE.md"), "--script", str(DEMO_SCRIPT), "--config", str(config),
+         "--json-out", str(out)],
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    finished = exporter.get_finished_spans()
+    if not enabled:
+        assert finished == ()
+        return
+    (root,) = [s for s in finished if s.name == "patchpilot.agent.run"]
+    assert dict(root.attributes or {})["patchpilot.run_id"] == json.loads(out.read_text())["run_id"]
+    assert tracing._state.tracer is None  # the command shut tracing down (spans flushed)

@@ -2,7 +2,7 @@
 
 An evaluated and observable AI agent for resolving software issues. The agent works through a fixed set of controlled tools, uses test feedback, and waits for human approval before anything is exported.
 
-> **Status: Phase 4 (Evaluation and benchmarking) complete; awaiting review.** The agent loop, the six tools, a hardened Docker test runner, patch validation, an approval-gated export, and an evaluation framework (baseline vs agent, hidden-test grading, metrics, failure taxonomy, SQLite results, ablations) work. **No real-model evaluation has been run yet**, and tracing and the dashboard are not implemented. See [`PROJECT_STATUS.md`](PROJECT_STATUS.md) for exactly what works today, [`docs/evaluation.md`](docs/evaluation.md) for the evaluation method, [`docs/security.md`](docs/security.md) for the security model, and [`docs/design/phase0-technical-design.md`](docs/design/phase0-technical-design.md) for the approved design.
+> **Status: Phase 5 Stage 5A (OpenTelemetry instrumentation) complete; awaiting review.** Phase 4 (evaluation) is approved. The agent loop, the six tools, a hardened Docker test runner, patch validation, an approval-gated export, and an evaluation framework (baseline vs agent, hidden-test grading, metrics, failure taxonomy, SQLite results, ablations) work. **No real-model evaluation has been run yet.** Runs and evaluations can be traced with OpenTelemetry (off by default; spans go to stderr until Jaeger export in Stage 5B, see [`docs/observability.md`](docs/observability.md)); the dashboard is not implemented. See [`PROJECT_STATUS.md`](PROJECT_STATUS.md) for exactly what works today, [`docs/evaluation.md`](docs/evaluation.md) for the evaluation method, [`docs/security.md`](docs/security.md) for the security model, and [`docs/design/phase0-technical-design.md`](docs/design/phase0-technical-design.md) for the approved design.
 
 ## Problem statement
 
@@ -131,7 +131,7 @@ The test suite blocks all outbound network connections and removes `ANTHROPIC_AP
 
 ## Technology stack
 
-Python 3.12, Pydantic, Typer, the Anthropic Python SDK, Docker, ripgrep, pytest, SQLite (Python's built-in `sqlite3`), Ruff, mypy, uv, and GitHub Actions. OpenTelemetry/Jaeger and Streamlit arrive in Phase 5, as set out in the design document.
+Python 3.12, Pydantic, Typer, the Anthropic Python SDK, Docker, ripgrep, pytest, SQLite (Python's built-in `sqlite3`), Ruff, mypy, uv, and GitHub Actions. OpenTelemetry (API and SDK) for tracing; Jaeger export and Streamlit arrive in later Phase 5 stages, as set out in the design document.
 
 ## Evaluation methodology, results and limitations
 

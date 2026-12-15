@@ -1,8 +1,10 @@
 # PatchPilot — Project Status
 
 ## Current phase
-**Phase 4: Evaluation and benchmarking.** Implementation complete; **awaiting review and explicit approval.**
-Phase 5 has **not** started. Phase 4 is committed locally and **not pushed** (as instructed).
+**Phase 5: Observability and dashboard — Stage 5A (OpenTelemetry instrumentation).**
+Stage 5A is implemented, with a telemetry error-isolation hardening pass and two follow-up fixes, and is **awaiting review and explicit approval**. Stages 5B (Jaeger/OTLP),
+5C (Streamlit dashboard) and 5D (end-to-end verification) have **not** started.
+Stage 5A changes are **uncommitted** in the working tree (not committed or pushed, as instructed).
 
 ## Approval status
 | Phase | Status |
@@ -11,10 +13,103 @@ Phase 5 has **not** started. Phase 4 is committed locally and **not pushed** (as
 | 1 Foundation | Approved |
 | 2 Agent and tools | Approved |
 | 3 Sandbox and approval | Approved (pushed at `14d3c89`, including the WSL file-mode fix) |
-| 4 Evaluation | Submitted for review, not yet approved |
-| 5–6 | Not started |
+| 4 Evaluation | Approved (pushed at `46f8591`; MIT licensing pushed by the owner at `9e86d63`) |
+| 5A Tracing instrumentation | Submitted for review, not yet approved |
+| 5B–5D, 6 | Not started |
 
-## Implemented functionality (Phase 4)
+## Phase 5 Stage 5A: OpenTelemetry instrumentation
+Full description (span tree, attribute reference, what is never recorded, limits): **`docs/observability.md`**.
+
+### Implemented functionality
+- **Dependencies**: `opentelemetry-api` and `opentelemetry-sdk` (1.46.1 locked in `uv.lock`). No auto-instrumentation packages and no OTLP exporter yet (Stage 5B).
+- **`observability/tracing.py`**: `span(name, attributes)` context manager, `current_span()`, `configure_tracing()`, `shutdown_tracing()`, `tracing_session()`. PatchPilot keeps its own `TracerProvider` (no global). Off by default; when off, no OTel call is made. Every OTel call is isolated: errors are logged and ignored; exceptions from traced code are recorded (type + redacted message, no stack trace) and re-raised. `None` attributes are dropped (unavailable ≠ 0); strings are redacted with the log redactor and capped at 300 characters, lists at 20 items.
+- **`observability/attributes.py`**: pure functions that describe LLM responses, agent/baseline results and test runs as span attributes. Token attributes only when reported; run token totals only when every call reported usage; cost only when computable.
+- **Configuration**: new strict `[telemetry]` section (`enabled = false`, `exporter = "console"`, `service_name`) in `PatchPilotConfig` and `configs/default.toml`. The console exporter writes JSON spans to **stderr**.
+- **Instrumented boundaries** (existing code, no behaviour change):
+  - `AgentRunner.run` → `patchpilot.agent.run`, `patchpilot.agent.step`, `patchpilot.llm.request`; termination, rejected and refused tool calls as span events. The run ID is now generated at the start of the run so the span and the result share it.
+  - `RetryingProvider.complete` → `patchpilot.llm.attempt` per try, `patchpilot.llm.retry` / `retries_exhausted` events.
+  - `ToolRegistry.execute` → `patchpilot.tool.execute` (name, call id, status, duration, error code; never arguments or output).
+  - `SubmitPatchTool.run` → `patchpilot.patch.submit` (fingerprint and counts only).
+  - `DockerTestRunner.run` → `patchpilot.tests.run` (status, exit code, counts, duration; no test names or output).
+  - `BaselineRunner.run` → `patchpilot.baseline.run` + `patchpilot.llm.request`.
+  - `grade()` → `patchpilot.eval.grade` (verdict and counts only; no hidden test names).
+  - `EvaluationRunner` → `patchpilot.eval.experiment`, `patchpilot.eval.run`.
+- **CLI**: `agent run` and `eval run` enable tracing from their config and always flush and shut it down when the command ends. The known `ANTHROPIC_API_KEY` value (if set) is added to redaction via a new `config.known_secrets()`.
+
+### Files changed in Stage 5A
+Created:
+- `src/patchpilot/observability/{__init__,tracing,attributes}.py`
+- `tests/tracing_helpers.py`, `tests/unit/test_tracing.py` (17 tests), `tests/unit/test_tracing_agent.py` (15), `tests/unit/test_tracing_eval.py` (5)
+- `docs/observability.md`
+
+Modified:
+- `src/patchpilot/agent/loop.py`, `src/patchpilot/llm/retry.py`, `src/patchpilot/tools/registry.py`, `src/patchpilot/tools/submit_patch.py`, `src/patchpilot/sandbox/docker_runner.py`, `src/patchpilot/evaluation/{baseline,grader,experiment}.py` (spans around existing logic; the original bodies moved unchanged into private `_run`/`_execute`/`_submit`/`_grade` helpers where needed)
+- `src/patchpilot/config.py` (`TelemetryConfig`, `known_secrets`), `configs/default.toml` (`[telemetry]`), `src/patchpilot/cli.py`, `src/patchpilot/eval_cli.py`
+- `tests/conftest.py` (`spans` fixture), `tests/unit/test_cli_agent.py` (+2 tests), `tests/integration/test_docker_sandbox.py` (+1 real-Docker test) — additions only
+- `pyproject.toml`, `uv.lock` (OpenTelemetry), `README.md`, `docs/security.md`, `PROJECT_STATUS.md`
+
+Deleted: none. No existing test was modified or removed.
+
+### Tests executed (actual results, 2026-12-13)
+| Command | Result |
+|---|---|
+| `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` | **638 passed, 0 failed, 0 skipped** (598 before + 40 new; 16 real-Docker tests) |
+| `uv run ruff check` | All checks passed |
+| `uv run ruff format --check` | 93 files already formatted |
+| `uv run mypy` (strict, `src` + `tests`) | No issues in 87 source files |
+| `agent run` replay demo with `[telemetry] enabled = true` (real Docker) | Exit 0, `patch_submitted`; 32 spans in 1 trace on stderr (1 run, 7 steps, 7 LLM requests, 7 attempts, 7 tool executions, 2 test runs, 1 patch submission); no span output on stdout |
+| Same demo without the tracing config | Exit 0; 0 spans |
+| `eval run` of `configs/eval/replay-smoke.toml` with tracing on (real Docker grading) | 12 of 12 runs completed; 1 experiment span, 12 `eval.run`, 6 agent + 6 baseline runs, 12 grade spans, 16 test runs; no hidden test name, `hidden_tests` path, `sk-ant-` string, traceback or warning in the trace output |
+| `git status` of `evaluation_data/` and `tests/fixtures/` after all runs | Unchanged |
+| Mutation check: 5 protections disabled one at a time (dropping `None`, run token totals only when complete, exception recording, redaction, tool-error status) | Every one made at least one tracing test fail |
+
+The first edited test file used a wrong `search_code` argument name (`query` instead of `pattern`) and a `ModelPrice` without its required fields; both were test-code mistakes, fixed in the new tests. No product bug was found.
+
+### Hardening pass: telemetry error isolation (requested by the reviewer, 2026-12-14)
+Gaps found in `observability/tracing.py` and fixed (no change to span or attribute names, agent, tools, evaluation or CLI output):
+- **Attribute cleaning was unguarded**: `_clean()` (redaction) ran outside `_safely()` in `SpanHandle.set`, `event` and `fail`. Now each value is cleaned separately; a value that cannot be cleaned is **dropped**, never exported uncleaned; `fail` then sets an error status without a description.
+- **`record_exception` called `str(exc)` unguarded** inside `span()`'s `except` block: an exception whose `__str__` fails would have replaced the application's exception. Now the description is optional and the original exception is always re-raised.
+- **Tracer creation was unguarded**: `provider.get_tracer()` and building the redactor ran outside `_safely()`. Now a failure leaves tracing off (fail closed) and a partly configured provider is shut down.
+- **Context handling**: a failed `detach` left the ended span as the active context, so later spans nested under it. Now the previous context is attached again. Nothing in the exit path can raise, so detach/end failures never replace an application exception. `current_span()`'s `is_recording()` call is guarded.
+- **Diagnostics**: `_safely()` logged with `exc_info=True` (full traceback, possibly including sensitive messages), and a failure inside logging (e.g. a raising filter) propagated, including from `span()`'s `finally`. Now `_report()` logs only the operation and the exception type, once per kind at WARNING then DEBUG, and ignores logging failures.
+
+Files: `src/patchpilot/observability/tracing.py` (the fix), `tests/unit/test_tracing_isolation.py` (13 new tests), `docs/observability.md`, `PROJECT_STATUS.md`.
+
+| Command | Result |
+|---|---|
+| `uv run pytest tests/unit/test_tracing_isolation.py` | 13 passed |
+| Same 13 tests against the pre-hardening `tracing.py` | 10 failed, 3 passed (attach failure, end failure and broken span methods were already isolated; kept as regression guards) |
+| `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` | **651 passed**, 0 failed, 0 skipped (638 + 13) |
+| `uv run ruff check` / `ruff format --check` / `mypy` | All checks passed / 94 files already formatted / no issues in 88 source files |
+
+### Follow-up fixes after review (2026-12-15)
+- **Partly configured provider when processor setup fails**: if the `TracerProvider` was created but adding its span processor failed, the provider was not shut down. `build()` in `configure_tracing()` now shuts it down and re-raises the original error, so `_safely()` reports it and tracing stays off (fail closed). A failure of that shutdown is only reported, so it cannot replace the configuration error. Successful configuration is unchanged.
+- **Documentation**: `docs/observability.md` now states that restoring the context after a failed detach is best-effort: if re-attaching the previous context also fails (or it could not be read), the error is reported (operation and exception type only) and suppressed, and later spans may nest under the ended span.
+
+Files: `src/patchpilot/observability/tracing.py`, `tests/unit/test_tracing_isolation.py` (4 new tests, 17 in total), `docs/observability.md`, `PROJECT_STATUS.md`.
+
+| Command | Result |
+|---|---|
+| `uv run pytest tests/unit/test_tracing_isolation.py` | 17 passed |
+| The 2 partial-provider tests against the previous `tracing.py` | Both failed (the other 2 new tests, success path and best-effort restore, pass on both versions as expected) |
+| Tracing test files + `test_cli_agent.py` | 61 passed |
+| `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` | **655 passed**, 0 failed, 0 skipped (651 + 4) |
+| `uv run ruff check` / `ruff format --check` / `mypy` | All checks passed / 94 files already formatted / no issues in 88 source files |
+
+### Decisions and trade-offs (for review)
+- **Own namespace (`patchpilot.*`) instead of the incubating OTel GenAI conventions** (`gen_ai.*`), whose names are still changing; only `error.type` uses the standard name.
+- **Terminations by limit are not marked as errors**; `model_error` and `tool_error` are.
+- **The termination event is placed on the span where the stop happened** (step, LLM request or run span), and the reason is also an attribute of the run span.
+- **The `agent run` run ID is now created at the start of the run** instead of at the end, so the span and the stored result share it. Results are otherwise identical (tested: on, off and with a failing exporter give equal results).
+
+### Outstanding issues and limitations (Stage 5A)
+- No OTLP export or Jaeger yet (5B); spans are only printed to stderr.
+- Trace IDs are not stored in the SQLite results; spans and results are matched by run ID.
+- The review/approval commands are not traced.
+- Redaction is pattern-based (Anthropic keys and the configured key); error messages and termination details can contain repository file paths.
+- All Phase 4 limitations below still apply; no real-model run has been made.
+
+## Phase 4 functionality (approved)
 Full methodology, trust boundaries, metric definitions and limits: **`docs/evaluation.md`**.
 
 - **Benchmark task format** (`evaluation/task.py`). A task is a directory: `task.toml` (strict Pydantic schema), `issue.md`, `repo/` (what the systems see), `hidden_tests/` (evaluator only), optional `reference.patch`. Provenance is a tagged union: `synthetic` (author, date, how the bug was made) or `historical` (repository URL, 40-hex pre-fix commit, issue URL, fix commit URL, SPDX license and URL, verifier and date — all required). `split` is `dev` or `heldout`. Static validation reports every problem at once, including a hidden test that also exists in `repo/`, unsafe or symlinked hidden files, tests whose file does not exist, no `fail_to_pass` test from a hidden file, and a reference patch that fails the Phase 3 patch policy.
@@ -30,7 +125,7 @@ Full methodology, trust boundaries, metric definitions and limits: **`docs/evalu
 - **Small, backward-compatible hooks in Phase 1–3 code**: `DockerTestRunner` reports per-test outcomes (`test_outcomes`, not passed to the model) and accepts allow-listed pytest options (only `--continue-on-collection-errors`, used by the grader); duplicate JUnit entries keep the worse outcome; `StepRecord.latency_s` (measured); `AgentRunner(system_prompt=, prompt_version=)`; `Workspace.apply_patch`.
 - **CI**: new steps `eval validate --verify`, the replay evaluation and report with real Docker grading, and a check that `evaluation_data/` and fixtures are unchanged.
 
-## Files changed in Phase 4
+### Phase 4: Files changed
 Created:
 - `src/patchpilot/evaluation/{__init__,task,baseline,grader,failures,metrics,store,experiment}.py`, `src/patchpilot/eval_cli.py`
 - `evaluation_data/README.md`, `evaluation_data/tasks/<5 tasks>/` (task.toml, issue.md, repo/, hidden_tests/, reference.patch)
@@ -45,7 +140,7 @@ Modified:
 
 Deleted: none. The six-tool interface and every tool schema are unchanged.
 
-## Tests executed (actual results, 2026-12-11)
+### Phase 4: Tests executed (actual results, 2026-12-11)
 | Command | Result |
 |---|---|
 | `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` | **598 passed, 0 failed, 0 skipped** (416 before Phase 4 + 182 new; 15 real-Docker integration tests) |
@@ -65,7 +160,7 @@ Bugs found by the new tests and fixed:
 - `build_context` returned an empty context for a relative repository path (the safe file reader needs an absolute root).
 - A baseline whose edits could not be applied was classified "no patch produced" instead of the more specific "patch validation failure" (precedence order fixed).
 
-## Implementation decisions and deviations (for review)
+### Phase 4: Implementation decisions and deviations
 - **Grading runs in the same Docker sandbox as the agent's tests**, with one allow-listed extra pytest option. A stronger separation (a second container that runs pytest from a read-only copy of trusted test infrastructure) is possible but was not built; the residual risk is documented.
 - **The baseline gets PatchPilot-retrieved context**, not the model's own exploration; the heuristic is deterministic and documented as the main difference between the systems.
 - **Synthetic dataset only.** Sourcing historical issues needs web access to verify provenance and licenses, which this environment does not have for arbitrary sites; I did not invent any. The schema and validation for historical tasks are implemented and tested.
@@ -73,12 +168,12 @@ Bugs found by the new tests and fixed:
 - **Experiment runs are sequential.**
 - **Project license: MIT (finalized by the project owner).** `LICENSE` at the repository root (Copyright (c) 2026 PatchPilot contributors); `pyproject.toml` declares `license = "MIT"`. The synthetic benchmark tasks are MIT-licensed and every `task.toml` says so; a future historical task keeps its upstream license (`docs/evaluation.md` §3).
 
-## Outstanding issues
+### Phase 4: Outstanding issues
 - **No real-model evaluation has been run** (no API key authorised); every result so far is from scripted replay runs and measures nothing about model capability.
 - The dataset is 5 tasks; the 30–40 task target is not met.
-- The Phase 4 CI steps have not run on GitHub (not pushed, as instructed).
+- At the time of the Phase 4 report its CI steps had not run on GitHub; the owner has since pushed Phase 4.
 
-## Known limitations and risks (Phase 4)
+### Phase 4: Known limitations and risks
 - Patched code runs in the same process as pytest during grading; a deliberately malicious patch could tamper with pytest or the JUnit report. Mitigations for grading integrity: protected config files, restored test files, hidden tests written last, and Docker isolation. These reduce risk but do not eliminate it. Human approval is a separate safeguard for patch export, not grading integrity.
 - `relevant_code_not_found` vs `incorrect_code_change` assumes the reference fix's files are the right place to fix the bug.
 - Grading judges only the listed tests; `expected.behavior` is for humans.
@@ -213,8 +308,9 @@ See `docs/security.md` §4 for the full list. In short:
 ## Phase 1 summary (approved)
 Project setup (`src/` layout, uv, Ruff, strict mypy), Pydantic/TOML configuration with secrets only from `ANTHROPIC_API_KEY`, `TerminationReason`/`Outcome`, redacting logging, provider-independent LLM types, retry wrapper, deterministic replay provider, Anthropic adapter (unverified against the live API), pricing, CLI (`version`, `config show`, `llm smoke`), CI workflow.
 
-## Next phase
-Phase 5, Observability and dashboard (not started; needs explicit approval of Phase 4):
-- OpenTelemetry spans for runs, steps, LLM calls, tool executions, test runs, grading and approval, exported over OTLP to a local Jaeger;
-- a Streamlit dashboard reading the Phase 4 SQLite store: totals, resolution rates with counts, unavailable vs zero, failure categories, per-run timeline and trajectory, diff review calling the Phase 3 approval gate.
-Before or alongside it, the dataset should grow and a first real-model dev run should be authorised.
+## Next stage
+Stage 5B, Jaeger integration (not started; needs explicit approval of Stage 5A):
+- an OTLP exporter option in `[telemetry]` (endpoint from config or the standard `OTEL_EXPORTER_OTLP_*` variables, no hard-coded host);
+- a Docker Compose file for a local Jaeger, with start/stop instructions;
+- tests that an unreachable collector never breaks a run, and a manual check that traces appear in the Jaeger UI with the expected hierarchy.
+Then 5C (Streamlit dashboard on the Phase 4 SQLite store) and 5D (end-to-end verification), each after approval.

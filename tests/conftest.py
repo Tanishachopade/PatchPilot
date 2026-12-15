@@ -54,3 +54,17 @@ def workspace(source_repo: Path) -> Iterator[Any]:
     ws = Workspace.create(source_repo)
     yield ws
     ws.cleanup()
+
+
+@pytest.fixture
+def spans() -> Iterator[Any]:
+    """Enable tracing into an in-memory exporter for one test, then disable it."""
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from patchpilot.config import TelemetryConfig
+    from patchpilot.observability.tracing import configure_tracing, shutdown_tracing
+
+    exporter = InMemorySpanExporter()
+    assert configure_tracing(TelemetryConfig(enabled=True), exporter=exporter)
+    yield exporter
+    shutdown_tracing()

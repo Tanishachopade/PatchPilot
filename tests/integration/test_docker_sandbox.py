@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -282,3 +283,17 @@ def test_output_is_streamed_without_daemon_logs(
     result = docker_runner.run(workspace.root, [])
     assert result.status is dr.TestStatus.FAILED
     assert "assert -1 == 5" in result.output_tail  # captured although --log-driver none
+
+
+def test_real_test_run_produces_a_trace_span(
+    docker_runner: dr.DockerTestRunner, workspace: Workspace, spans: Any
+) -> None:
+    result = docker_runner.run(workspace.root, [])
+    (span,) = [s for s in spans.get_finished_spans() if s.name == "patchpilot.tests.run"]
+    attributes = dict(span.attributes or {})
+    assert attributes["patchpilot.tests.status"] == result.status.value == "failed"
+    assert attributes["patchpilot.tests.exit_code"] == 1
+    assert result.counts is not None
+    assert attributes["patchpilot.tests.failed"] == result.counts.failed >= 1
+    assert attributes["patchpilot.tests.duration_s"] == result.duration_s
+    assert span.end_time is not None and span.start_time is not None

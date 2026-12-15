@@ -84,6 +84,11 @@ The image (`docker/sandbox.Dockerfile`) is `python:3.12-slim` pinned by digest, 
   The exact bytes are then written with `O_CREAT|O_EXCL|O_NOFOLLOW` (never overwriting, never through a symlink), and an `exported` record is appended.
 - PatchPilot never applies the patch to the original repository, never pushes, and never opens pull requests. The person applies the exported file themselves.
 
+### 2.6 Tracing (Phase 5)
+- Tracing is off by default. When on, spans carry identifiers, counts, durations, statuses and error types only: never prompts, issue text, tool arguments, file contents, test output, hidden test names or patch text (only the patch fingerprint). Strings are redacted like log lines and capped at 300 characters; exceptions are recorded without stack traces.
+- Trace context is not passed into the test container: the container still receives no host environment.
+- An instrumentation or export failure is logged and ignored; it cannot change a run's result. Details: `docs/observability.md`.
+
 ## 3. How the controls are tested
 - `tests/unit/test_safe_fs.py`: directory swapped for a symlink after the path check (read and write), symlinked parent on create, final symlink, FIFO, hard link to an outside file, atomic write, no setuid.
 - `tests/unit/test_paths.py`, `tests/unit/test_tools.py`: traversal, `.git`, symlink escapes, FIFOs and hard links through the tools, unauthorized changes rejected by `submit_patch`.
