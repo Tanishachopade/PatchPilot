@@ -7,7 +7,9 @@ license = "MIT"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "anthropic>=2.18,<3",
+    "httpx2>=2.18,<3",
     "opentelemetry-api>=1.30",
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
     "opentelemetry-sdk>=1.30",
     "pydantic>=2.12,<3",
     "typer>=0.15",
@@ -15,6 +17,11 @@ dependencies = [
 
 [project.scripts]
 patchpilot = "patchpilot.cli:app"
+
+[project.optional-dependencies]
+dashboard = [
+    "streamlit>=1.40",
+]
 
 [dependency-groups]
 dev = [
@@ -48,6 +55,12 @@ files = ["src", "tests"]
 exclude = ["^tests/fixtures/"]
 
 [[tool.mypy.overrides]]
+# pandas ships no type information (it comes with the optional Streamlit extra and
+# is only used to hand tables to Streamlit).
+module = ["pandas", "pandas.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
 module = "tests.*"
 disallow_untyped_defs = false
 disallow_incomplete_defs = false
@@ -57,4 +70,8 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 markers = [
     "docker: needs a running Docker daemon and the sandbox image (skipped otherwise, unless PATCHPILOT_REQUIRE_DOCKER=1)",
+    "jaeger: needs a running Jaeger (docker/observability.compose.yaml); skipped otherwise, unless PATCHPILOT_REQUIRE_JAEGER=1",
+    "network: clones a real repository from github.com; skipped unless PATCHPILOT_NETWORK_TESTS=1",
+    "browser: drives the web UI in headless Chromium (Node Playwright); skipped unless PATCHPILOT_BROWSER_TESTS=1",
+    "openrouter: makes real OpenRouter calls with your OPENROUTER_API_KEY (free model); skipped unless PATCHPILOT_OPENROUTER_TESTS=1",
 ]

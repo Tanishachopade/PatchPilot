@@ -1,0 +1,36 @@
+# Local trace viewer for PatchPilot: Jaeger v2 (all-in-one), in-memory storage.
+#
+#   docker compose -f docker/observability.compose.yaml up -d --wait
+#   docker compose -f docker/observability.compose.yaml down
+#
+# - The image is pinned by digest (the multi-arch index of jaegertracing/jaeger
+#   2.20.0), so every machine runs exactly the same Jaeger.
+# - Storage is in memory: traces disappear when the container stops. Nothing is
+#   written to the host.
+# - Both ports are published on 127.0.0.1 only, so neither the UI nor the OTLP
+#   receiver is reachable from other machines. Jaeger has no authentication.
+# - PatchPilot's own test containers are unrelated: they still run with no network.
+name: patchpilot-observability
+
+services:
+  jaeger:
+    image: jaegertracing/jaeger@sha256:46a886260e04002d8f45e213fc39063fa11a50446048fdaa64786fc0840cb9f8
+    # The image's default all-in-one configuration: OTLP receivers, in-memory
+    # storage and the query UI.
+    ports:
+      - "127.0.0.1:16686:16686" # Jaeger UI and query API
+      - "127.0.0.1:4318:4318" # OTLP over HTTP (what PatchPilot sends)
+    user: "10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 256
+    restart: "no"
+    healthcheck:
+      # Port 13133 is Jaeger's health-check endpoint inside the container only.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:13133/status"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 2s

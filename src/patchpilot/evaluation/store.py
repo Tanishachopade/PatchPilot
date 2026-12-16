@@ -145,6 +145,38 @@ class ResultStore:
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._init_schema()
 
+    @classmethod
+    def open_read_only(cls, path: Path) -> ResultStore:
+        """Open an existing result database for reading only.
+
+        Unlike the constructor this never creates a file, a directory or a table:
+        SQLite opens the file with `mode=ro` and `query_only` rejects every write,
+        so readers (the dashboard) cannot change results even by accident. A
+        missing file, a non-PatchPilot database or another schema version is a
+        `StoreError`.
+        """
+        if not path.is_file():
+            raise StoreError(f"No result database at {path}")
+        try:
+            conn = sqlite3.connect(
+                f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None, timeout=5
+            )
+        except sqlite3.Error as exc:
+            raise StoreError(f"Cannot open {path} read-only: {type(exc).__name__}") from exc
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            rows = conn.execute("SELECT version FROM schema_version").fetchall()
+        except sqlite3.Error as exc:
+            conn.close()
+            raise StoreError(f"{path} is not a PatchPilot result database") from exc
+        if len(rows) != 1 or rows[0]["version"] != SCHEMA_VERSION:
+            conn.close()
+            raise StoreError(f"{path} has an unsupported result database schema")
+        store = cls.__new__(cls)
+        store._conn = conn
+        return store
+
     def _init_schema(self) -> None:
         self._conn.executescript(_SCHEMA)
         rows = self._conn.execute("SELECT version FROM schema_version").fetchall()
@@ -295,6 +327,14 @@ class ResultStore:
             (run_id,),
         ).fetchall()
         return [FailureObservation(**dict(r)) for r in rows]
+
+    def observation_categories(self, run_id: str) -> list[str]:
+        """Category names only (no evidence), for readers that must not see evidence."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT category FROM failure_observations WHERE run_id = ? ORDER BY category",
+            (run_id,),
+        ).fetchall()
+        return [str(r["category"]) for r in rows]
 
     def summaries(self, experiment_id: str) -> list[RunSummary]:
         summaries = []

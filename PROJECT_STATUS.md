@@ -1,10 +1,10 @@
 # PatchPilot — Project Status
 
 ## Current phase
-**Phase 5: Observability and dashboard — Stage 5A (OpenTelemetry instrumentation).**
-Stage 5A is implemented, with a telemetry error-isolation hardening pass and two follow-up fixes, and is **awaiting review and explicit approval**. Stages 5B (Jaeger/OTLP),
-5C (Streamlit dashboard) and 5D (end-to-end verification) have **not** started.
-Stage 5A changes are **uncommitted** in the working tree (not committed or pushed, as instructed).
+**OpenRouter provider (free models), on top of web Stage 3.** Implemented and verified (below); **awaiting review**. Nothing is committed or pushed. The previous milestone follows.
+
+**Web agent workspace — Stage 3 complete (3a–3h): the browser UI on the Stage 2 backend.**
+The owner authorised completing all of Stage 3 without stopping between substeps. Stage 3 is implemented and verified (below) and is **awaiting review and explicit approval**. It is built in the working clone on top of Stage 2 (`3757d6a` + `patchpilot-phase5-final.patch` + `patchpilot-web-stage2.patch`) and delivered as one patch, `patchpilot-web-stage3.patch`; nothing is committed or pushed, as instructed. Phase 6 has not started.
 
 ## Approval status
 | Phase | Status |
@@ -14,8 +14,231 @@ Stage 5A changes are **uncommitted** in the working tree (not committed or pushe
 | 2 Agent and tools | Approved |
 | 3 Sandbox and approval | Approved (pushed at `14d3c89`, including the WSL file-mode fix) |
 | 4 Evaluation | Approved (pushed at `46f8591`; MIT licensing pushed by the owner at `9e86d63`) |
-| 5A Tracing instrumentation | Submitted for review, not yet approved |
-| 5B–5D, 6 | Not started |
+| 5A Tracing instrumentation | Approved (committed and pushed by the owner at `3757d6a`) |
+| 5B Jaeger, dashboard, end-to-end | Submitted for review with the fixes after review, not yet approved |
+| Web 1 Inspection and plan | Approved with W1–W7 and additional requirements 1–6 |
+| Web 2 Backend | Verified by the owner in their repository (930 passed, 4 skipped; Jaeger 3 passed; Ruff, format, mypy clean); Stage 3 plan approved with D1–D5 |
+| Web 3 Browser UI (3a–3h) | Submitted for review as one patch, not yet approved |
+| OpenRouter provider and `openrouter-free` profile | Submitted for review, not yet approved |
+| 6 | Not started |
+
+## OpenRouter provider (free models)
+Full description in `docs/providers.md`.
+
+### Implemented
+- `llm/openrouter_provider.py`: OpenAI-compatible Chat Completions adapter over `httpx2` (already installed with the Anthropic SDK; now declared directly, no new package). It handles system, user and assistant messages, tool specs, several tool calls per response, JSON arguments (malformed ones are kept for schema rejection, never executed), tool results (`ERROR: ` prefix for errors), stop reasons, usage (cached tokens counted once; unreported never zero), request IDs, timeouts and connection failures. `reasoning_details` is echoed back opaquely; reasoning text is dropped.
+- Errors mapped onto the existing hierarchy, so `RetryingProvider` retries only transient failures. New fatal types: `quota_exceeded` (a 429 that resets more than 5 minutes later, e.g. the daily free-model cap) and `unexpected_charge` (a charge reported for a `:free` model stops the run). Key never in messages (removed if echoed).
+- Fixed base URL. No fallback model list or router is ever sent; `openrouter/...` routers are refused in config. The model must be an exact `vendor/model` ID.
+- `OPENROUTER_API_KEY` (environment only): factory, `config show` (set/not set), redaction in logs and traces (`sk-or-…` and the value), removed from the dashboard's environment, never given to the UI, git or Docker.
+- Web: profile `openrouter-free` → `configs/web/openrouter-free.toml` (`z-ai/glm-5.3:free`, `max_cost_usd = 0.05`). Every OpenRouter profile needs a cost limit; a profile named `…-free` must use a `:free` model. When a model call fails, the job message now says why (for example a rejected key or a rate limit).
+- Price table: `z-ai/glm-5.3:free` at $0 with its source (OpenRouter models API, retrieved 2026-12-16). Other models stay "unknown", never zero.
+- CLI: `patchpilot llm check --config …` makes one real call that offers a tool and reports missing or rejected key, unavailable model, no tool calling, rate limit or quota. It refuses paid models without `--allow-paid`.
+
+### Model selection evidence (2026-12-16)
+From `GET https://openrouter.ai/api/v1/models` and `/models/z-ai/glm-5.3:free/endpoints` (public, no key): prompt and completion price `0`; supported parameters include `tools` and `tool_choice`; one endpoint, status up, 100% recent uptime; 1M context. 16 free models were listed; routers and models without `tools`/`tool_choice` were excluded. **Not exercised with a live key** (none was available here); the opt-in live test and `llm check` do that.
+
+### Tests executed (actual results, 2026-12-16)
+| Check | Result |
+|---|---|
+| `PATCHPILOT_REQUIRE_DOCKER=1 PATCHPILOT_REQUIRE_DASHBOARD=1 uv run pytest` | **1185 passed, 6 skipped** (3 Jaeger, 1 network, 1 browser, 1 OpenRouter live: each opt-in, run below). Stage 3 had 1078 passed: 107 new tests (`test_openrouter_provider.py` 66, `test_openrouter_integration.py` 41). |
+| `-m jaeger` (Jaeger up) / `-m network` / `-m browser` | 3 passed / 1 passed / 1 passed (the browser test now also puts an OpenRouter sentinel key in the parent environment and checks the UI process never has it) |
+| `-m openrouter` without a key | 1 skipped (needs `PATCHPILOT_OPENROUTER_TESTS=1` and your `OPENROUTER_API_KEY`) |
+| Ruff check / format check / mypy | all passed / 149 files already formatted / no issues in 141 source files |
+| `llm smoke`, agent demo, `scripts/demo_review.sh` | exit 0 each |
+| `patchpilot llm check --config configs/web/openrouter-free.toml` without a key | exit 2: "OPENROUTER_API_KEY environment variable is not set" |
+| `git diff -- tests/fixtures evaluation_data` | unchanged |
+
+Two existing tests had their expected values updated for intended changes, not loosened: the shipped profile list now includes `openrouter-free`, and the no-patch message of a model error now includes the reason.
+
+### Limitations
+- Free models change, are rate-limited per minute and per day, and vary in tool-calling quality; some free endpoints may log prompts (your issue text and code).
+- In traces the OpenRouter model ID is `[filtered]` (the unchanged Stage 5 rule refuses values with a slash); the provider is shown and the full name stays in results.
+- If OpenRouter reports a different model name in its response than the configured one, and the price table does not list it, the cost is unknown and the cost limit stops the run (fail closed).
+
+## Web agent workspace, Stage 3 (3a–3h): browser UI
+Full description in `docs/web.md` §4a–§4c (backend additions) and §8–§9 (UI and its tests).
+
+### Stage 3b–3h: implemented functionality
+- **3b Launcher and access token:** `patchpilot web` (`web/launch.py`, `web/auth.py`). Binds 127.0.0.1 with `server.allowedHosts` limited to `localhost`/`127.0.0.1`, CORS and XSRF protection on, no error details in the browser, no usage statistics. A new 256-bit token for every start, printed once as a sign-in link; the UI process gets only its SHA-256, in its environment. The UI's environment is an allow-list; the UI refuses to run if a non-empty credential-like variable is present.
+- **3c App shell:** `web/app.py` (entry: environment check, sign-in, navigation) with two sections: Agent Workspace (New run, Runs, Run details) and Observability (read-only), the six existing pages rendered by the same `dashboard.app.render_page` that `patchpilot dashboard` uses (a pure extraction; the dashboard command is unchanged).
+- **3d New run:** URL, issue and profile form against `JobStore.submit`, with clear refusals (bad URL, empty issue, full queue, storage limit) and duplicate handling.
+- **3e Runs and progress:** runs table; run details with live progress (`st.fragment(run_every=…)` only while the run is active; refreshing stops when it ends), structured events and test summaries, a stalled-run warning based on worker liveness, **Cancel run** and **Run again**.
+- **3f Review:** diff, fingerprint, files, test runs, latest decision; approve (name plus confirmation, bound to the fingerprint on screen), reject (reason), export to a new file in `exports_dir`, all through `web.review` and the unchanged gate. No download button; nothing applied, committed or pushed.
+- **3g Tests:** AppTest suite (`test_web_app.py`, 37), launcher and token (`test_web_launch.py`, 19), view rows (`test_web_views.py`, 14), and an opt-in browser end-to-end test (`test_web_browser.py` with `tests/browser/web_flow.cjs`, Node Playwright).
+- **3h:** `docs/web.md` §6, §8, §9; `README.md`; `docs/security.md` §2.8; a CI step that starts `patchpilot web`, checks its health endpoint and sign-in link, and runs the worker until idle.
+
+### Stage 3 files (relative to Stage 2)
+- New (26): `src/patchpilot/web/{app,auth,launch,liveness,review,ui,views}.py`, `src/patchpilot/web/ui_pages/{__init__,new_run,runs,run,obs_overview,obs_comparison,obs_failures,obs_performance,obs_history,obs_saved_runs}.py`, `tests/browser/{run_worker.py,web_flow.cjs}`, `tests/integration/test_web_browser.py`, `tests/unit/test_web_{app,launch,liveness,retention,review,views}.py`.
+- Modified (14): `.github/workflows/ci.yml`, `PROJECT_STATUS.md`, `README.md`, `configs/web.toml`, `docs/security.md`, `docs/web.md`, `pyproject.toml` (a `browser` test marker only), `src/patchpilot/cli.py` (`web` command; `worker` uses `open_job_store` and the beacon), `src/patchpilot/dashboard/app.py` (`render_page` extracted from `main`), `src/patchpilot/web/{config,jobs,worker}.py`, `tests/unit/test_web_cli.py` (one assertion added), `tests/unit/test_web_worker.py` (tests added only).
+- No dependency added (`uv.lock` unchanged). No existing test removed or weakened.
+
+### Stage 3: tests executed (actual results, 2026-12-16, final state)
+| Check | Result |
+|---|---|
+| `PATCHPILOT_REQUIRE_DOCKER=1 PATCHPILOT_REQUIRE_DASHBOARD=1 uv run pytest` | **1078 passed, 5 skipped** (3 Jaeger, 1 network, 1 browser: each run separately below). Stage 2 had 930 passed: 148 new tests. |
+| `PATCHPILOT_BROWSER_TESTS=1 uv run pytest -m browser` (headless Chromium, real UI and worker processes, Docker) | 1 passed. The browser saw Queued → Running → Finished without reloading, approved and exported; the exported file equals the patch; the origin repository is unchanged; the UI process had neither the API key nor the GitHub token of its parent. |
+| `PATCHPILOT_REQUIRE_JAEGER=1 uv run pytest -m jaeger` (Jaeger up) | 3 passed |
+| `PATCHPILOT_NETWORK_TESTS=1 uv run pytest -m network` | 1 passed |
+| `uv run ruff check` / `uv run ruff format --check` / `uv run mypy` | all passed / 144 files already formatted / no issues in 137 source files |
+| Agent demo (CI command), `scripts/demo_review.sh`, the new CI web step (run locally) | exit 0 / exit 0 / exit 0 |
+| `git diff --exit-code -- tests/fixtures evaluation_data` | unchanged |
+| Manual: real `patchpilot web` and real `patchpilot worker`, run submitted in a browser for `octocat/Hello-World` | real clone (commit `7fd1a60…`), finished with `model_error` (the demo script only fits the sample repository), shown as "finished without submitting a patch"; worker stopped cleanly |
+
+### Stage 3: decisions and limitations
+- **Page files.** Pages are small scripts in `web/ui_pages/` (code in `web/ui.py`) so that Streamlit's AppTest can open each page; the directory is not called `pages/`, which Streamlit would auto-discover.
+- **Browser test is opt-in** (`PATCHPILOT_BROWSER_TESTS=1`; Node.js with `playwright` and Docker). CI runs the AppTest suite and a start-up smoke step, not the browser test. In the browser test the worker clones a local origin instead of github.com (the demo script only fits the sample repository); the real clone is covered by the network test and the manual run.
+- **Empty credential variables are ignored** by the UI's environment check: Streamlit sets `MAPBOX_API_KEY=""` itself. Any non-empty one stops the UI.
+- Streamlit's table toolbar offers a CSV download of table contents (run metadata, events, test summaries; never the patch), and the patch code block has a copy button.
+- The token protects against other local pages and programs, not against processes running as the same OS user. Single user, one machine.
+
+### Ruff file count: owner's 229 vs the clone
+Unchanged from the Stage 3a finding below: the clone now formats 144 files (Stage 2: 119). The difference in the owner's repository comes from extra `.py`/`.md` files there that are neither excluded nor gitignored; the read-only commands to list them are in the Stage 3a report.
+
+## Web agent workspace, Stage 3a: backend additions
+Stage 3 plan approved with D1 (access token), D2 (no model reasoning or raw tool arguments in the UI), D3 (no browser download; export to a new local file only), D4 (worker stays a separately started process), D5 (retention from the last review decision), and requirements: never auto-delete an approved, unexported patch (refuse submissions instead); robust worker liveness (not PID alone: stale heartbeats, PID reuse); investigate the Ruff file-count difference without touching recovery files; keep the six observability pages and Stage 2 guarantees; stay in scope; stop after each substep. Full description: `docs/web.md` §4a–§4c.
+
+### Implemented functionality
+- **Worker liveness** (`web/liveness.py`): `worker.json` written atomically at start and every `heartbeat_s` by a worker thread (idle or busy), removed on a clean stop. It records a random instance id, PID, process start time (`/proc/<pid>/stat` field 22), kernel boot id and current job. `worker_liveness()` reports `running` / `stale` (process exists, heartbeat too old) / `stopped` (no record, PID gone, PID reused by another process, record from before a reboot) / `unknown` (unreadable). Jobs record the claiming `worker_instance`; the running worker fails jobs claimed by any other instance, even with a live PID and fresh heartbeat.
+- **Review service** (`web/review.py`): `load_review` (patch, fingerprint of exactly those bytes, files, gate state, structured test summaries; no reasoning text or tool arguments), `approve_job`, `reject_job`, `export_job`. Each holds the job lock and calls the existing gate unchanged. Export writes a new file in `exports_dir` named `patchpilot-<owner>-<repo>-<job12>-<sha12>.patch` (`-2`, `-3`… if taken); never a browser-supplied path, never an overwrite, never inside the jobs directory.
+- **Retention (D5) and protection (requirement 1):** age counts from the later of the last status update and the last review decision. Pruning takes each job's lock without waiting and skips held jobs. Never auto-deleted: approved patches not exported since the approval (even above the size limit), and runs whose review records are unreadable or no longer match the submitted patch.
+- **Storage limit at submission:** `JobStore.submit` raises `StorageLimitError` when storage exceeds `max_total_bytes` or free space is below `min_free_bytes`, with a message that approved patches are kept until exported or rejected. `web.config.open_job_store()` applies the limits (the worker uses it).
+- **Config:** `exports_dir` (default `~/PatchPilot-exports`; must not contain or be inside `jobs_dir`) and `ui_port` (default 8502, 1024–65535) in `WebSettings` and `configs/web.toml`.
+
+### Files changed in Stage 3a (relative to Stage 2)
+- New: `src/patchpilot/web/liveness.py`, `src/patchpilot/web/review.py`, `tests/unit/test_web_liveness.py` (28), `tests/unit/test_web_retention.py` (20), `tests/unit/test_web_review.py` (18).
+- Modified: `src/patchpilot/web/jobs.py` (`worker_instance`, `StorageLimitError`, storage limits in the constructor, `job_lock`, `run_store`, `retention`, locked review-aware `prune`), `src/patchpilot/web/worker.py` (instance id, `beacon()`, instance-aware recovery), `src/patchpilot/web/config.py` (`exports_dir`, `ui_port`, `open_job_store`), `src/patchpilot/cli.py` (`worker` uses `open_job_store` and runs inside the beacon), `configs/web.toml`, `docs/web.md`, `PROJECT_STATUS.md`, `tests/unit/test_web_worker.py` (12 tests added), `tests/unit/test_web_cli.py` (one assertion added: `worker.json` removed after a clean stop).
+- Existing tests: none removed, none weakened. `recover_stale`, `claim_next` and `JobStore()` keep their earlier signatures (new parameters are optional).
+
+### Tests executed (actual results, 2026-12-16)
+| Check | Result |
+|---|---|
+| `PATCHPILOT_REQUIRE_DOCKER=1 PATCHPILOT_REQUIRE_DASHBOARD=1 uv run pytest` | **1008 passed, 4 skipped** (3 Jaeger tests, Jaeger not running; 1 opt-in network test). Stage 2 had 930 passed, 4 skipped: 78 new tests. |
+| `PATCHPILOT_REQUIRE_JAEGER=1 uv run pytest -m jaeger` (Jaeger up, run separately) | 3 passed |
+| `PATCHPILOT_NETWORK_TESTS=1 uv run pytest -m network` (run separately) | 1 passed |
+| `uv run ruff check` / `uv run ruff format --check` / `uv run mypy` | all passed / 124 files already formatted / no issues in 117 source files |
+| Agent demo (CI command) and `scripts/demo_review.sh` | exit 0 (`patch_submitted`, 7 steps) / exit 0, approval-gate demo passed |
+| `git diff --exit-code -- tests/fixtures evaluation_data` | unchanged |
+| Mutation checks (each made tests fail, then restored) | approval protection removed: 5 fail; prune without the job lock: 1; no start-time check: 2; no instance check: 2; no submit storage check: 3; retention from `updated_at` only: 2 |
+| Manual: real `patchpilot worker` | `worker_liveness` reported `running` while it served and `stopped` after Ctrl-C (exit 0; `worker.json` removed) |
+| Original repository `/home/user/PatchPilot` | still `3757d6a` with the same 31 status entries; not modified. Recovery patches in the deliver directory untouched. |
+
+### Ruff file count: 229 (owner's repository) vs 119 (working clone)
+Investigated read-only; nothing deleted or modified. The clone's 119 (now 124) is exactly the tracked and new project `.py` files plus 14 `.md` files (Ruff 0.17.6 also formats Python code blocks in Markdown), minus `tests/fixtures` and `evaluation_data` (`extend-exclude`). Per state: `46f8591` 85, `9e86d63` 85, `3757d6a` 94, Phase 5 105, Stage 2 119. The Ruff version is pinned by `uv.lock`, so the version does not explain the difference. Ruff skips `.venv` by default in any case, but applies `.gitignore` only inside a git repository (tested: without `.git`, a gitignored `build/` file was counted). The 110 extra files must therefore be `.py`/`.md` files in the owner's directory that are neither excluded nor gitignored, most likely restored or extracted copies of earlier states, or recovery folders inside the repository directory. This cannot be confirmed from here; read-only commands for the owner are in the Stage 3a report.
+
+### Outstanding issues and limitations (Stage 3a)
+- No UI yet: liveness, review and export are reachable from Python only until Stages 3b–3f.
+- Approved patches are never pruned, so un-exported approvals can fill storage; submissions are then refused with a clear message until they are exported or rejected.
+- Liveness is advisory (same-user processes can write `worker.json`) and needs the UI and worker in one PID namespace; without `/proc` only the heartbeat age is checked.
+- `storage_used()` walks the jobs tree on every submission (bounded by the storage limit; acceptable for a single user).
+
+## Web agent workspace, Stage 2: backend
+Plan approved with W1–W7 and the owner's additional requirements: browser approval only through the existing fingerprint-checked gate (no automatic apply, commit or push; export writes a new file); the six observability pages stay read-only, with the Agent Workspace as a separate section (Stage 3); hardened worker (crashes, cancellation, duplicates, stale jobs, container cleanup, storage limits); all sandbox, secret, tracing and security guarantees kept. Full description: **`docs/web.md`**.
+
+Before implementation the original repository (`/home/user/PatchPilot`) was compared with the working clone by content, not only by HEAD. Both are at `3757d6a` with the same 31 `git status` entries, but 7 files differ: the original holds Stage 5B before the review fixes (identical to `3757d6a` + `patchpilot-stage5b.patch`), the clone holds the complete Phase 5 (`3757d6a` + `patchpilot-phase5-final.patch`). Stage 2 was built in the clone; the original was not modified (re-checked after Stage 2: still identical to `3757d6a` + `patchpilot-stage5b.patch`).
+
+### Implemented functionality
+- **Shared run service** (`agent/service.py`): `run_agent(...)`, used by `patchpilot agent run` (its output is byte-for-byte the same as before, except the temporary path and wall time) and by the worker.
+- **Agent loop hooks (W5):** an optional progress observer (structured `ProgressEvent`s only, no model text, arguments, file contents or patches; an observer error is logged and ignored) and an optional cancel check before every LLM call and tool call (`AgentCancelled`). Without them a run is identical to before.
+- **Test-result summaries (W6):** `ToolCallRecord.test_summary` for successful `run_tests` calls (status, exit code, counts, up to 50 failing test IDs, a truncation flag, duration).
+- **Hardened GitHub clone (W4):** a strict URL pattern, an anonymous shallow clone with an allowlisted environment, https only, no redirects, hooks, submodules or LFS, object checks, and time, size and file-count limits.
+- **File-based job queue:** a single-worker lock, at-most-once claims, duplicate detection under a lock, a bounded queue, cancellation (queued and running), stale and crashed-worker recovery, capped events, retention and storage limits, no-follow and size-capped record reads.
+- **Worker (W3):** `patchpilot worker [--until-idle]`. Clone, working copy, agent run with the job's label on sandbox containers, review-gate storage, cleanup of the working copy and the job's containers; on start, recovery of a crashed worker's jobs, working copies and containers. Ctrl-C or SIGTERM cancels the job in progress (lock-free) and exits.
+- **Model profiles (W7):** `configs/web.toml` with `replay-demo` (no API calls) and `claude-opus` (paid, `max_cost_usd = 2.0`). A paid profile without a cost limit is refused at start.
+
+### Files changed in Web Stage 2 (relative to the complete Phase 5)
+- New: `src/patchpilot/agent/progress.py`, `src/patchpilot/agent/service.py`, `src/patchpilot/web/{__init__,github,jobs,config,worker}.py`, `configs/web.toml`, `configs/web/replay-demo.toml`, `configs/web/anthropic.toml`, `docs/web.md`, `tests/unit/test_agent_progress.py`, `tests/unit/test_web_github.py`, `tests/unit/test_web_jobs.py`, `tests/unit/test_web_worker.py`, `tests/unit/test_web_cli.py`, `tests/integration/test_web_docker.py`.
+- Modified: `src/patchpilot/agent/loop.py` (observer, cancel check, test summaries), `src/patchpilot/agent/result.py` (`TestSummary`), `src/patchpilot/cli.py` (`agent run` uses the service; new `worker` command), `src/patchpilot/sandbox/docker_runner.py` (optional, validated extra container labels; no isolation flag changed), `pyproject.toml` (a `network` test marker), `README.md`, `docs/security.md`, `PROJECT_STATUS.md`, `tests/unit/test_docker_runner.py` (tests added only).
+- Existing tests: none removed, none changed. Tests replace `cli.DockerTestRunner`, so the service takes the test runner as a parameter and that patch point still works.
+
+### Tests executed (actual results, 2026-12-16)
+| Check | Result |
+|---|---|
+| `PATCHPILOT_REQUIRE_DOCKER=1 PATCHPILOT_REQUIRE_DASHBOARD=1 uv run pytest` | **930 passed, 4 skipped** (3 Jaeger tests, Jaeger not running; 1 opt-in network test). Phase 5 had 787 passed, 3 skipped: 144 new tests. |
+| `PATCHPILOT_REQUIRE_JAEGER=1 uv run pytest -m jaeger` (Jaeger up, run separately) | 3 passed |
+| `PATCHPILOT_NETWORK_TESTS=1 uv run pytest -m network` (real clone of `octocat/Hello-World`, run separately) | 1 passed |
+| `uv run ruff check` / `uv run ruff format --check` / `uv run mypy` | all passed / 119 files formatted / no issues in 112 source files |
+| Agent demo (CI step) and `scripts/demo_review.sh` | exit 0; agent-demo output identical to Phase 5 (except temporary path and wall time); approval-gate demo passed |
+| `git diff --exit-code -- tests/fixtures evaluation_data` | unchanged |
+| Mutation checks | a check-then-remove claim and an unlocked submit each make a race test fail (4 real processes); a plain `git clone` runs a user-configured hook that the hardened clone does not |
+| Manual: real worker process | real clone of `octocat/Hello-World` (commit `7fd1a60…`), duplicate submit returned the same job, job finished with `model_error` (the demo script does not fit that repository), no working copy or labelled container left; a second worker refused (exit 2); SIGINT stopped the worker cleanly |
+
+### Decisions and deviations (for review)
+- **Cancellation is not a termination reason.** A cancelled run raises `AgentCancelled` and produces no `AgentResult`; the job records `cancelled`. Adding a `TerminationReason` would have changed the Phase 0 vocabulary, the failure taxonomy and an existing test.
+- **Container labels.** Leftover containers are found by a new `patchpilot.web-job=<id>` label, so the worker never removes containers of CLI or evaluation runs. This is the only change to the Docker runner; all isolation flags are unchanged.
+- **Jobs directory** defaults to `~/.local/state/patchpilot/web` (Linux filesystem), not inside the repository: working copies are bind-mounted into Docker, and DrvFS on WSL caused the Phase 3 file-mode issue.
+- **No submit command.** Jobs are queued through `JobStore.submit` (the Stage 3 UI will call it); until then from Python (`docs/web.md` §6).
+- **Signal handling.** Ctrl-C only sets an in-memory flag that the cancel check reads; the handler does no file I/O, because it can run while the main thread holds a job lock.
+
+### Outstanding issues and limitations (Web Stage 2)
+- The browser UI, its review page (diff, approve, reject, export) and the Agent Workspace section are Stage 3 and not built.
+- A cancel request waits for a test run already in progress (bounded by `sandbox.test_timeout_s`).
+- If the worker is killed (SIGKILL), a running sandbox container keeps running until the next worker start removes it.
+- Same-user processes can read and write the jobs directory; the queue uses `flock` (Linux, WSL; not native Windows).
+- The paid profile has not been run against the live API (no paid calls were made).
+
+## Phase 5 Stage 5B: Jaeger/OTLP, dashboard and end-to-end verification
+Plan approved with decisions D1 (OTLP over HTTP), D2 (Jaeger v2, digest-pinned, in-memory, localhost only), D3 (Streamlit as an optional extra), D4 (Jaeger tag-search links, no migration), D5 (strictly read-only dashboard, no sensitive fields), D6 (CI runs OTLP and dashboard tests, plus a separate Jaeger job). Full description: **`docs/observability.md`** (§6–§11).
+
+### Implemented functionality
+- **Structured-only telemetry** (additional requirement 1). `tracing.py` now enforces that every exported string (attribute, event value, status description) is, after redaction, a short identifier token; anything else becomes `[filtered]`. `SpanHandle.fail(error_type)` no longer takes a description; exceptions are recorded by type name only (`exception.message` removed). Removed: the `patchpilot.termination_detail` attribute, the terminated event's `patchpilot.detail`, every free-text status description (exception, LLM-error, tool-error, test-runner-note, infrastructure-error messages) and `patchpilot.sandbox.image`. Tool names chosen by the model are traced only if registered, otherwise `unknown`. The details still exist in result records and SQLite.
+- **OTLP export** (`exporter = "otlp"`): `opentelemetry-exporter-otlp-proto-http` 1.46.1 (new core dependency), imported only when selected. New config: `otlp_endpoint` (plain http(s) only: no credentials, query or fragment; unset defers to `OTEL_EXPORTER_OTLP_*`, config wins), `export_timeout_s` and `shutdown_timeout_s` (default 5 s, max 60). Spans are batched on a background thread.
+- **Bounded shutdown** (additional requirement 2): no OTel atexit hook; `shutdown_tracing()` flushes on a daemon thread and gives up at `shutdown_timeout_s`, returning whether the flush finished.
+- **Jaeger**: `docker/observability.compose.yaml` (Jaeger 2.20.0 pinned by multi-arch digest, in-memory, ports 16686 and 4318 on 127.0.0.1 only, non-root, read-only root filesystem, no capabilities, `no-new-privileges`, memory and PID limits, healthcheck) and `configs/telemetry-otlp.toml`.
+- **Read-only store access** (additional requirement 3): `ResultStore.open_read_only()` (SQLite URI `mode=ro`, `PRAGMA query_only`, never creates a file or directory, rejects foreign or other-version databases) and `observation_categories()` (category names only, no evidence).
+- **Dashboard** (`src/patchpilot/dashboard/`): `links.py` (validated, URL-encoded Jaeger tag-search links for agent runs `patchpilot.run_id` and eval runs `patchpilot.eval.run_id`, with a time window from stored timestamps; additional requirement 4), `data.py` (allow-listed views over the result database and `--save-dir` run directories, reusing `summaries()` and `aggregate()`), `app.py` (Streamlit: overview, baseline vs agent, failure analysis, performance, experiment history, saved runs; no controls that change anything), `launch.py` and the `patchpilot dashboard` command (127.0.0.1, headless, no usage statistics, no file watching, no API key passed). Streamlit 1.68.0 is the optional `dashboard` extra.
+- **CI**: the main job installs all extras, requires the dashboard tests (`PATCHPILOT_REQUIRE_DASHBOARD=1`), and starts the real dashboard against the smoke-run database, checks its health endpoint and that the database is unchanged. A separate `jaeger` job starts the Compose Jaeger and runs the Jaeger integration tests with `PATCHPILOT_REQUIRE_JAEGER=1`. **Not yet run on GitHub** (nothing pushed).
+
+### Files changed in Stage 5B (relative to `3757d6a`)
+- New: `src/patchpilot/dashboard/{__init__,links,data,app,launch}.py`, `docker/observability.compose.yaml`, `configs/telemetry-otlp.toml`, `tests/otlp_helpers.py`, `tests/unit/test_tracing_otlp.py`, `tests/unit/test_dashboard_{links,data,app}.py`, `tests/integration/test_jaeger.py`.
+- Modified: `src/patchpilot/observability/{tracing,attributes}.py`, `src/patchpilot/config.py`, `src/patchpilot/cli.py`, `src/patchpilot/agent/loop.py`, `src/patchpilot/evaluation/{baseline,experiment,store}.py`, `src/patchpilot/sandbox/docker_runner.py`, `src/patchpilot/tools/registry.py`, `configs/default.toml`, `pyproject.toml`, `uv.lock`, `.github/workflows/ci.yml`, `tests/conftest.py` (opt-in `loopback_network` fixture), `tests/unit/test_tracing{,_agent,_isolation}.py`, `README.md`, `docs/observability.md`, `docs/security.md`, `PROJECT_STATUS.md`.
+
+### Existing tests changed (reported for review; none removed, none weakened)
+- `test_tracing.py::test_strings_are_redacted_and_capped` → replaced by `test_only_safe_tokens_are_exported` and `test_secrets_are_removed_even_when_token_shaped` (the 300-character cap no longer exists; free text is now filtered entirely, a stricter rule).
+- `test_tracing.py::test_exceptions_are_recorded_redacted_and_reraised` → `..._by_type_only_...`: now asserts the message is **not** exported.
+- `test_tracing.py::test_telemetry_config_is_strict`: asserted that `exporter = "otlp"` was rejected "before Stage 5B"; now asserts an unknown exporter (`zipkin`) is rejected.
+- `test_tracing_agent.py::test_invalid_and_unknown_tool_calls_are_step_events`: the unregistered tool `shell` is now recorded as `unknown` (and asserted absent).
+- `test_tracing_isolation.py`: one call to `fail()` updated to the one-argument form; the test's assertion is unchanged.
+
+### Tests executed: initial Stage 5B verification (2026-12-15, before the fixes below)
+| Command | Result |
+|---|---|
+| `PATCHPILOT_REQUIRE_DOCKER=1 PATCHPILOT_REQUIRE_JAEGER=1 PATCHPILOT_REQUIRE_DASHBOARD=1 uv run pytest` (Jaeger up) | **774 passed**, 0 skipped |
+| `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` (Jaeger stopped) | 771 passed, 3 skipped (the opt-in Jaeger tests: "Jaeger not reachable") |
+| `PATCHPILOT_REQUIRE_JAEGER=1 uv run pytest tests/integration/test_jaeger.py` (Jaeger up) | 3 passed |
+| Same with Jaeger stopped | 3 errors (fails as intended when required) |
+| `uv run ruff check` / `ruff format --check` / `mypy` | All checks passed / 105 files formatted / no issues in 99 source files |
+| Mutation check: unbounded wait in `_shutdown_within` | the 3 bounded-shutdown tests failed (CLI exit took 31 s); restored |
+
+New tests: 28 OTLP (`test_tracing_otlp.py`, real exporter to an in-process fake collector: payload hierarchy and content, env/config endpoint, disabled mode, connection refused, hanging collector, HTTP 500/503/400/404, exporter construction failure, blocking provider, endpoint validation, timeout bounds, a real CLI process exiting within the deadline), 2 agent-level sensitive-value tests, 39 link tests, 25 data-layer tests, 21 app/launcher tests (Streamlit AppTest), 3 Jaeger integration tests, and one tracing test split in two. Suite total went from 655 to 774.
+
+### Fixes after review (2026-12-15)
+- **Test fix: CLI exit bound** (`tests/unit/test_tracing_otlp.py`). On a slow filesystem (WSL DrvFS) `test_cli_exit_is_bounded_when_the_collector_hangs` failed (about 31.5 s). Root cause, reproduced here with 1 ms injected per file system call: interpreter start-up and imports took 27 s *before* the run finished; the shutdown deadline still fired after 1 s and only daemon threads were left. The test timed process start-up, not exit. It now times from the "Agent run finished" log line to process exit (< 10 s; waiting for the hung export would take 30 s) and requires the deadline message. New test `test_abandoned_export_leaves_nothing_that_blocks_interpreter_exit`: after the deadline every leftover thread is a daemon and no atexit hook is registered. Both tests fail with an unbounded wait and with a non-daemon shutdown thread (exit then took 30.2 s). No product code changed.
+- **Test fix: dashboard AppTest timeout** (`tests/unit/test_dashboard_app.py`). `test_missing_database_shows_guidance_and_creates_nothing` timed out after 30 s on DrvFS. Root cause: Streamlit's per-command usage tracking (active even with usage statistics off) calls `inspect.getmodule()` on the first `st.*` command, and the first such call in a process resolves the source path of every loaded module (73,958 file system calls here) inside AppTest's timed window. A module-scoped fixture now fills `inspect`'s cache before any render; a guard test fails if it stops covering the loaded modules. The timeout and every assertion are unchanged; the dashboard stays read-only. The live dashboard pays the same one-time cost on its first page load on a slow filesystem (no timeout there).
+- **Telemetry privacy fix** (`src/patchpilot/tools/registry.py`, `src/patchpilot/observability/attributes.py`). `patchpilot.tool.call_id` (generated by the model) is no longer exported; tool name, status, duration, fatal status and error type are kept. `patchpilot.llm.model` (from configuration or the provider response) is exported only if it has the shape of a model identifier (`model_identifier()`: lowercase, starts with a letter, at most 64 characters, separator-delimited segments of at most 12 characters, mixed letter-digit segments at most 4), otherwise as `[filtered]`; a missing model stays unavailable. Secret redaction and the safe-token check still apply afterwards. 14 new tests in `test_tracing_agent.py`; against the unfixed code the call-id test fails and 5 of 7 unsafe model strings leak. `docs/observability.md` updated.
+
+### Tests executed: final verification (2026-12-15, after all fixes)
+| Command | Result |
+|---|---|
+| `PATCHPILOT_REQUIRE_DOCKER=1 uv run pytest` (Jaeger not running) | **787 passed, 3 skipped** (the 3 opt-in Jaeger tests: "Jaeger not reachable") |
+| Jaeger started with `docker/observability.compose.yaml`, then `PATCHPILOT_REQUIRE_JAEGER=1 uv run pytest -m jaeger` | **3 passed** (run separately, not in the same run as the 787) |
+| `uv run ruff check` | All checks passed |
+| `uv run ruff format --check` | 105 files already formatted |
+| `uv run mypy` (strict) | No issues in 99 source files |
+
+The suite grew from 774 to 790 tests: 2 from the test fixes and 14 from the privacy fix.
+
+### End-to-end verification (actually run; details in `docs/observability.md` §9)
+Jaeger up → traced `agent run` (saved for review) → traced replay `eval run` (12 runs) → each of the 13 dashboard links found exactly its own trace through Jaeger's API, and the Jaeger UI opened one with 1 trace → 253 stored spans contained none of: issue text, patch line, 12 termination details, 8 evidence texts, 7 hidden test names, local paths, free-form keys → all 6 dashboard pages rendered in Chromium without errors; database SHA-256 unchanged → with Jaeger stopped the dashboard still worked and `agent run` exited 0 after about 5 s → tracing off produced no exporter output → `review export` still refused the unapproved run and `scripts/demo_review.sh` passed → fixtures and benchmark data unchanged.
+
+### Outstanding issues and limitations (Stage 5B)
+- **CI not yet run on GitHub**, including the new `jaeger` job and the dashboard health step (verified locally only).
+- Jaeger keeps traces in memory; links to runs older than the current Jaeger find nothing.
+- Links are tag searches: an evaluation run's link opens the whole experiment trace containing it; a large clock change could move a trace outside the ±10-minute window.
+- The dashboard has no authentication; it relies on binding to 127.0.0.1. Jaeger likewise.
+- If a collector is down, OpenTelemetry's own exporter logs errors to stderr (endpoint only) and exit can be delayed up to the configured timeouts (about 5 s by default).
+- Approval commands are still not traced; the dashboard shows review status but cannot approve (by design, D5).
+- WSL / Docker Desktop port forwarding was not tested.
+- All earlier limitations still apply; **no real-model run has been made**, and the replay evaluations are pipeline demonstrations, not capability results.
 
 ## Phase 5 Stage 5A: OpenTelemetry instrumentation
 Full description (span tree, attribute reference, what is never recorded, limits): **`docs/observability.md`**.
@@ -309,8 +532,4 @@ See `docs/security.md` §4 for the full list. In short:
 Project setup (`src/` layout, uv, Ruff, strict mypy), Pydantic/TOML configuration with secrets only from `ANTHROPIC_API_KEY`, `TerminationReason`/`Outcome`, redacting logging, provider-independent LLM types, retry wrapper, deterministic replay provider, Anthropic adapter (unverified against the live API), pricing, CLI (`version`, `config show`, `llm smoke`), CI workflow.
 
 ## Next stage
-Stage 5B, Jaeger integration (not started; needs explicit approval of Stage 5A):
-- an OTLP exporter option in `[telemetry]` (endpoint from config or the standard `OTEL_EXPORTER_OTLP_*` variables, no hard-coded host);
-- a Docker Compose file for a local Jaeger, with start/stop instructions;
-- tests that an unreachable collector never breaks a run, and a manual check that traces appear in the Jaeger UI with the expected hierarchy.
-Then 5C (Streamlit dashboard on the Phase 4 SQLite store) and 5D (end-to-end verification), each after approval.
+Web Stage 3 (browser UI: Agent Workspace section with submit, live progress, review page, approve/reject/export through the existing gate) — **not started**; it needs explicit approval of Web Stage 2 first. Phase 6 (experiments, CI and final documentation) — not started.

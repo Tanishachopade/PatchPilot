@@ -15,6 +15,12 @@ and both are checked before the corresponding work starts.
 
 `termination_reason` records why the loop stopped. Whether the task was
 resolved is NOT decided here; `outcome` stays NOT_EVALUATED (design D3).
+
+Two optional hooks exist for callers that show a run while it happens (the web
+worker): an observer that receives structured `ProgressEvent`s, and a cancel check
+asked before every LLM call and every tool call. Without them the loop behaves
+exactly as before. An observer that raises is logged and ignored: reporting progress
+must never change how a run goes.
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from patchpilot.agent.decision import AgentDecision, RejectedAction, ToolAction, decide
+from patchpilot.agent.progress import AgentCancelled, ProgressEvent
 from patchpilot.agent.prompts import (
     NO_TOOL_CALL_REMINDER,
     PROMPT_VERSION,
@@ -34,10 +41,12 @@ from patchpilot.agent.prompts import (
     initial_user_message,
 )
 from patchpilot.agent.result import (
+    MAX_SUMMARY_FAILING_TESTS,
     AgentMetrics,
     AgentResult,
     AgentTask,
     StepRecord,
+    TestSummary,
     ToolCallRecord,
 )
 from patchpilot.config import AgentLimits
@@ -56,9 +65,13 @@ from patchpilot.llm.types import (
 from patchpilot.observability.attributes import agent_result_attributes, llm_response_attributes
 from patchpilot.observability.tracing import current_span, span
 from patchpilot.tools.base import ToolContext
-from patchpilot.tools.registry import ToolRegistry
+from patchpilot.tools.registry import ToolExecution, ToolRegistry
+from patchpilot.tools.run_tests import RunTestsOutput
 
 logger = logging.getLogger(__name__)
+
+ProgressObserver = Callable[[ProgressEvent], None]
+CancelCheck = Callable[[], bool]
 
 
 @dataclass
@@ -79,10 +92,10 @@ class _RunState:
         if self.termination is None:  # the first reason wins
             self.termination = reason
             self.detail = detail
-            # Marks where in the trace (run or step span) the run was stopped.
+            # Marks where in the trace (run or step span) the run was stopped. The
+            # free-form detail stays in the result record; only the reason is traced.
             current_span().event(
-                "patchpilot.agent.terminated",
-                {"patchpilot.termination_reason": reason.value, "patchpilot.detail": detail},
+                "patchpilot.agent.terminated", {"patchpilot.termination_reason": reason.value}
             )
 
 
@@ -97,6 +110,8 @@ class AgentRunner:
         clock: Callable[[], float] = time.monotonic,
         system_prompt: str = SYSTEM_PROMPT,
         prompt_version: str = PROMPT_VERSION,
+        observer: ProgressObserver | None = None,
+        should_cancel: CancelCheck | None = None,
     ) -> None:
         # system_prompt/prompt_version exist for prompt ablations; the version is
         # recorded in every result so a run can always be traced to its prompt.
@@ -107,6 +122,24 @@ class AgentRunner:
         self._limits = limits
         self._prices = price_table if price_table is not None else PriceTable()
         self._clock = clock
+        self._observer = observer
+        self._should_cancel = should_cancel
+
+    def _notify(self, event: ProgressEvent) -> None:
+        if self._observer is None:
+            return
+        try:
+            self._observer(event)
+        except Exception:
+            logger.exception("Progress observer failed; the run continues")
+
+    def _check_cancel(self, state: _RunState) -> None:
+        # Not guarded like the observer: a cancel check that fails must not be read as
+        # "keep going", so its exception ends the run.
+        if self._should_cancel is not None and self._should_cancel():
+            logger.info("Agent run cancelled after %d step(s)", state.metrics.steps)
+            current_span().event("patchpilot.agent.cancelled", {})
+            raise AgentCancelled(state.metrics.steps)
 
     def run(self, task: AgentTask, ctx: ToolContext) -> AgentResult:
         run_id = uuid.uuid4().hex
@@ -128,7 +161,7 @@ class AgentRunner:
             result = self._run(run_id, task, ctx)
             run_span.set(agent_result_attributes(result))
             if result.termination_reason in _FAILED_TERMINATIONS:
-                run_span.fail(result.termination_reason.value, result.termination_detail)
+                run_span.fail(result.termination_reason.value)
             return result
 
     def _run(self, run_id: str, task: AgentTask, ctx: ToolContext) -> AgentResult:
@@ -138,12 +171,15 @@ class AgentRunner:
         ]
         tool_specs = self._registry.specs()
         logger.info("Agent run started for task %s", task.task_id)
+        self._notify(ProgressEvent(kind="run_started"))
 
         while state.termination is None:
+            self._check_cancel(state)
             self._check_budgets(state)
             if state.termination is not None:
                 break
             request = LLMRequest(system=self._system_prompt, messages=messages, tools=tool_specs)
+            self._notify(ProgressEvent(kind="step_started", step=state.metrics.steps + 1))
             with span(
                 "patchpilot.agent.step", {"patchpilot.step": state.metrics.steps + 1}
             ) as step_span:
@@ -154,7 +190,7 @@ class AgentRunner:
                 decision = decide(response, self._registry)
                 step = self._record_response(state, response, decision, latency)
                 messages.append(response.as_assistant_message())
-                step_span.set(_decision_attributes(decision))
+                step_span.set(_decision_attributes(decision, self._tool_label))
 
                 if response.stop_reason is StopReason.REFUSAL:
                     state.stop(TerminationReason.MODEL_ERROR, "The model refused the request")
@@ -168,7 +204,20 @@ class AgentRunner:
 
                 results: list[ToolResultBlock] = []
                 for action in decision.actions:
+                    self._check_cancel(state)
+                    recorded = len(step.tool_calls)
                     results.append(self._handle_action(action, ctx, state, step))
+                    for record in step.tool_calls[recorded:]:
+                        self._notify(
+                            ProgressEvent(
+                                kind="tool_finished",
+                                step=step.step,
+                                tool=self._tool_label(record.tool),
+                                status=record.status,
+                                error_code=record.error_code,
+                                test_summary=record.test_summary,
+                            )
+                        )
                     if state.termination is not None:
                         break
                 messages.append(Message(role="user", content=list(results)))
@@ -176,6 +225,11 @@ class AgentRunner:
         assert state.termination is not None
         state.metrics.wall_time_s = round(self._clock() - state.started, 3)
         logger.info("Agent run finished: %s (%s)", state.termination.value, state.detail)
+        self._notify(
+            ProgressEvent(
+                kind="run_finished", step=state.metrics.steps, termination_reason=state.termination
+            )
+        )
         return AgentResult(
             run_id=run_id,
             task_id=task.task_id,
@@ -198,7 +252,7 @@ class AgentRunner:
             try:
                 response = self._provider.complete(request)
             except LLMError as exc:
-                llm_span.fail(exc.error_type, f"{exc.error_type}: {exc}")
+                llm_span.fail(exc.error_type)
                 state.stop(TerminationReason.MODEL_ERROR, f"{exc.error_type}: {exc}")
                 return None
             cost = estimate_cost_usd(response.usage, response.model, self._prices)
@@ -270,6 +324,11 @@ class AgentRunner:
         state.steps.append(step)
         return step
 
+    def _tool_label(self, name: str) -> str:
+        """A tool name safe to trace: registered names only. The model chooses the
+        name it sends, so anything else is recorded as "unknown"."""
+        return name if name in self._registry.names else "unknown"
+
     def _handle_missing_tool_call(self, state: _RunState) -> None:
         state.metrics.responses_without_tool_call += 1
         state.consecutive_invalid += 1
@@ -301,7 +360,10 @@ class AgentRunner:
         def refuse(reason: TerminationReason, detail: str) -> ToolResultBlock:
             current_span().event(
                 "patchpilot.tool.refused",
-                {"patchpilot.tool.name": action.tool, "patchpilot.reason": reason.value},
+                {
+                    "patchpilot.tool.name": self._tool_label(action.tool),
+                    "patchpilot.reason": reason.value,
+                },
             )
             state.stop(reason, detail)
             step.tool_calls.append(
@@ -329,7 +391,7 @@ class AgentRunner:
         if isinstance(action, RejectedAction):
             current_span().event(
                 "patchpilot.tool.rejected",
-                {"patchpilot.tool.name": action.tool, "error.type": action.code},
+                {"patchpilot.tool.name": self._tool_label(action.tool), "error.type": action.code},
             )
             m.invalid_tool_calls += 1
             state.consecutive_invalid += 1
@@ -363,7 +425,10 @@ class AgentRunner:
             )
             current_span().event(
                 "patchpilot.tool.rejected",
-                {"patchpilot.tool.name": action.tool, "error.type": "repeated_call"},
+                {
+                    "patchpilot.tool.name": self._tool_label(action.tool),
+                    "error.type": "repeated_call",
+                },
             )
             m.tool_errors += 1
             self._count_tool_error(state, fatal=False)
@@ -417,6 +482,7 @@ class AgentRunner:
                 error_code=execution.error_code,
                 error_message=execution.error_message,
                 duration_s=execution.duration_s,
+                test_summary=_test_summary(action.tool, execution),
             )
         )
         if execution.status == "error":
@@ -446,15 +512,35 @@ class AgentRunner:
 _FAILED_TERMINATIONS = frozenset({TerminationReason.MODEL_ERROR, TerminationReason.TOOL_ERROR})
 
 
-def _decision_attributes(decision: AgentDecision) -> dict[str, list[str] | int]:
+def _decision_attributes(
+    decision: AgentDecision, label: Callable[[str], str]
+) -> dict[str, list[str] | int]:
     # Tool names only: the model's arguments and rationale are never recorded.
     return {
         "patchpilot.decision.actions": len(decision.actions),
         "patchpilot.decision.rejected": sum(
             isinstance(a, RejectedAction) for a in decision.actions
         ),
-        "patchpilot.decision.tools": [a.tool for a in decision.actions],
+        "patchpilot.decision.tools": [label(a.tool) for a in decision.actions],
     }
+
+
+def _test_summary(tool: str, execution: ToolExecution) -> TestSummary | None:
+    """The structured part of a successful run_tests result (W6); None for anything else."""
+    if tool != "run_tests" or execution.status != "ok" or execution.output is None:
+        return None
+    output = RunTestsOutput.model_validate(execution.output)
+    listed = output.failing_tests[:MAX_SUMMARY_FAILING_TESTS]
+    # The tool itself already shortens the list, so compare with the reported counts.
+    reported = output.counts.failed + output.counts.errors if output.counts else 0
+    return TestSummary(
+        status=output.status,
+        exit_code=output.exit_code,
+        counts=output.counts,
+        failing_tests=listed,
+        failing_tests_truncated=len(output.failing_tests) > len(listed) or reported > len(listed),
+        duration_s=output.duration_s,
+    )
 
 
 def _error_block(call_id: str, code: str, message: str) -> ToolResultBlock:

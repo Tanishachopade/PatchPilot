@@ -10,14 +10,17 @@ Rules enforced here:
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 ANTHROPIC_API_KEY_ENV = "ANTHROPIC_API_KEY"
+OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY"
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -54,14 +57,19 @@ class LLMConfig(_StrictModel):
     """Model and provider settings.
 
     `provider` defaults to "replay" so that no configuration path can make a paid
-    API call by accident; real runs must opt in with provider = "anthropic".
+    API call by accident; real runs must opt in with provider = "anthropic" or
+    provider = "openrouter".
+
+    For "openrouter", `model` is an exact OpenRouter model ID ("vendor/model", for
+    example "z-ai/glm-5.3:free"); free models end in ":free". OpenRouter accepts the
+    reasoning efforts "low", "medium" and "high" only.
 
     `temperature` and `effort` are optional and only sent when set. Current
     Anthropic models reject sampling parameters such as temperature with HTTP 400,
     so the default is to omit it.
     """
 
-    provider: Literal["anthropic", "replay"] = "replay"
+    provider: Literal["anthropic", "openrouter", "replay"] = "replay"
     model: str = Field(default="claude-opus-5-5", min_length=1)
     max_output_tokens: int = Field(default=16000, gt=0)
     temperature: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -69,6 +77,27 @@ class LLMConfig(_StrictModel):
     request_timeout_s: float = Field(default=300.0, gt=0)
     replay_script: Path | None = None
     retry: RetryConfig = RetryConfig()
+
+    @model_validator(mode="after")
+    def _check_openrouter(self) -> LLMConfig:
+        if self.provider != "openrouter":
+            return self
+        if not OPENROUTER_MODEL.fullmatch(self.model):
+            raise ValueError(
+                "llm.model must be an exact OpenRouter model ID such as "
+                "'z-ai/glm-5.3:free' (vendor/model) when llm.provider is 'openrouter'"
+            )
+        if self.model.split("/", 1)[0] == "openrouter":
+            # Routers such as openrouter/auto pick the model per request, so neither the
+            # model nor its price is known in advance.
+            raise ValueError("OpenRouter routers (openrouter/...) are not allowed; name a model")
+        if self.effort is not None and self.effort not in ("low", "medium", "high"):
+            raise ValueError("OpenRouter accepts llm.effort 'low', 'medium' or 'high' only")
+        return self
+
+
+# vendor/model, optionally with a variant suffix such as ":free". No spaces, no URL.
+OPENROUTER_MODEL = re.compile(r"[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*(?::[a-z0-9-]+)?")
 
 
 class AgentLimits(_StrictModel):
@@ -110,10 +139,43 @@ class TelemetryConfig(_StrictModel):
     """OpenTelemetry tracing. Off by default; when off, instrumentation is a no-op."""
 
     enabled: bool = False
-    # "console" writes finished spans as JSON to stderr. OTLP export (for Jaeger)
-    # is added in Phase 5 Stage 5B.
-    exporter: Literal["console"] = "console"
-    service_name: str = Field(default="patchpilot", min_length=1, max_length=100)
+    # "console" writes finished spans as JSON to stderr; "otlp" sends them over
+    # OTLP/HTTP (protobuf) to a collector such as Jaeger.
+    exporter: Literal["console", "otlp"] = "console"
+    service_name: str = Field(
+        default="patchpilot", min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    )
+    # Full OTLP/HTTP traces URL, e.g. "http://localhost:4318/v1/traces". When unset,
+    # the standard OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / OTEL_EXPORTER_OTLP_ENDPOINT
+    # variables apply, and then OpenTelemetry's default (http://localhost:4318).
+    otlp_endpoint: str | None = Field(default=None, max_length=2000)
+    # Each export request (retries included) is abandoned after this long.
+    export_timeout_s: float = Field(default=5.0, gt=0, le=60)
+    # Upper bound on how long flushing spans can delay the end of a command, even
+    # if the collector hangs.
+    shutdown_timeout_s: float = Field(default=5.0, gt=0, le=60)
+
+    @model_validator(mode="after")
+    def _check_endpoint(self) -> TelemetryConfig:
+        if self.otlp_endpoint is not None:
+            check_otlp_endpoint(self.otlp_endpoint)
+        return self
+
+
+def check_otlp_endpoint(url: str) -> None:
+    """Accept only a plain http(s) URL: no credentials, query or fragment, which
+    would otherwise be stored in config files and shown in logs."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("otlp_endpoint must be an http:// or https:// URL with a host")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("otlp_endpoint must not contain credentials")
+    if parts.query or parts.fragment:
+        raise ValueError("otlp_endpoint must not contain a query or fragment")
+    try:
+        parts.port  # noqa: B018 - raises ValueError for an invalid port
+    except ValueError as exc:
+        raise ValueError("otlp_endpoint has an invalid port") from exc
 
 
 class PatchPilotConfig(_StrictModel):
@@ -148,7 +210,14 @@ def get_anthropic_api_key(env: Mapping[str, str] | None = None) -> SecretStr | N
     return SecretStr(value) if value else None
 
 
+def get_openrouter_api_key(env: Mapping[str, str] | None = None) -> SecretStr | None:
+    """Return the OpenRouter API key from the environment, or None if unset or empty."""
+    source = os.environ if env is None else env
+    value = source.get(OPENROUTER_API_KEY_ENV, "").strip()
+    return SecretStr(value) if value else None
+
+
 def known_secrets(env: Mapping[str, str] | None = None) -> list[str]:
     """Secret values to redact from logs and spans, besides key-shaped strings."""
-    key = get_anthropic_api_key(env)
-    return [key.get_secret_value()] if key is not None else []
+    keys = (get_anthropic_api_key(env), get_openrouter_api_key(env))
+    return [key.get_secret_value() for key in keys if key is not None]

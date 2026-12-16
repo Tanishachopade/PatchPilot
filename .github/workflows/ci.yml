@@ -18,6 +18,8 @@ jobs:
       ANTHROPIC_API_KEY: ""
       # Docker integration tests must run in CI: fail instead of skipping them.
       PATCHPILOT_REQUIRE_DOCKER: "1"
+      # The dashboard tests need the optional Streamlit extra: fail if it is missing.
+      PATCHPILOT_REQUIRE_DASHBOARD: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -30,8 +32,8 @@ jobs:
       - name: Build the sandbox image (offline build from hash-pinned wheels)
         run: scripts/build_images.sh
 
-      - name: Install dependencies from the lockfile
-        run: uv sync --locked --python 3.12
+      - name: Install dependencies from the lockfile (all extras, incl. the dashboard)
+        run: uv sync --locked --all-extras --python 3.12
 
       - name: Ruff lint
         run: uv run ruff check
@@ -42,8 +44,9 @@ jobs:
       - name: mypy (strict)
         run: uv run mypy
 
-      - name: pytest (unit + Docker integration)
-        run: uv run pytest
+      - name: pytest (unit + Docker integration; OTLP and dashboard tests included)
+        # The opt-in Jaeger tests skip here; the `jaeger` job below runs them.
+        run: uv run pytest -rs
 
       - name: CLI smoke test (replay provider, no API key)
         run: uv run patchpilot llm smoke --script configs/replay/smoke.json
@@ -69,5 +72,67 @@ jobs:
           uv run patchpilot eval run configs/eval/replay-smoke.toml --db "$RUNNER_TEMP/eval.sqlite3"
           uv run patchpilot eval report --db "$RUNNER_TEMP/eval.sqlite3"
 
+      - name: Dashboard serves the evaluation results (read-only, localhost only)
+        run: |
+          db="$RUNNER_TEMP/eval.sqlite3"
+          before=$(sha256sum "$db")
+          uv run patchpilot dashboard --db "$db" --port 8765 > "$RUNNER_TEMP/dashboard.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 60); do
+            curl -fs http://127.0.0.1:8765/_stcore/health && break
+            sleep 1
+          done
+          curl -fs http://127.0.0.1:8765/_stcore/health
+          kill "$pid"
+          [ "$(sha256sum "$db")" = "$before" ]
+
+      - name: Web UI starts (localhost only, sign-in link printed) and the worker drains the queue
+        run: |
+          web="$RUNNER_TEMP/web"
+          printf '[web]\njobs_dir = "%s/jobs"\nexports_dir = "%s/exports"\nmin_free_bytes = 0\n\n[[profiles]]\nname = "replay-demo"\nlabel = "Replay demo"\nconfig = "configs/web/replay-demo.toml"\n' "$web" "$web" > "$RUNNER_TEMP/web.toml"
+          uv run patchpilot web --web-config "$RUNNER_TEMP/web.toml" --port 8766 > "$RUNNER_TEMP/web.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 60); do
+            curl -fs http://127.0.0.1:8766/_stcore/health && break
+            sleep 1
+          done
+          curl -fs http://127.0.0.1:8766/_stcore/health
+          grep -q "http://127.0.0.1:8766/?token=" "$RUNNER_TEMP/web.log"
+          kill "$pid"
+          uv run patchpilot worker --web-config "$RUNNER_TEMP/web.toml" --until-idle
+
       - name: Benchmark data and fixtures are unchanged by the runs
         run: git diff --exit-code -- evaluation_data tests/fixtures
+
+  jaeger:
+    name: OTLP export to a real Jaeger
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ANTHROPIC_API_KEY: ""
+      PATCHPILOT_REQUIRE_JAEGER: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install ripgrep (used by the search_code tool)
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Install dependencies from the lockfile
+        run: uv sync --locked --python 3.12
+
+      - name: Start Jaeger (pinned image, in-memory, localhost only)
+        run: docker compose -f docker/observability.compose.yaml up -d --wait
+
+      - name: Jaeger integration tests (traces arrive; dashboard links find them)
+        run: uv run pytest -m jaeger -rs tests/integration/test_jaeger.py
+
+      - name: Jaeger logs on failure
+        if: failure()
+        run: docker compose -f docker/observability.compose.yaml logs
+
+      - name: Stop Jaeger
+        if: always()
+        run: docker compose -f docker/observability.compose.yaml down

@@ -10,9 +10,10 @@ import re
 import sys
 from collections.abc import Iterable
 
-# Anthropic API keys start with "sk-ant-". Redacting by pattern also catches keys
-# that reach a log line through an exception message rather than our own code.
-_KEY_PATTERN = re.compile(r"sk-ant-[A-Za-z0-9_\-]+")
+# Anthropic API keys start with "sk-ant-", OpenRouter keys with "sk-or-". Redacting by
+# pattern also catches keys that reach a log line through an exception message rather
+# than our own code.
+_KEY_PATTERN = re.compile(r"sk-(?:ant|or)-[A-Za-z0-9_\-]+")
 REDACTED = "[REDACTED]"
 _LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 

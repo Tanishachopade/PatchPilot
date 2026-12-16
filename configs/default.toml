@@ -51,5 +51,8 @@ level = "INFO"
 # identifiers, counts, durations and statuses only: never prompts, issue text,
 # file contents, tool arguments or patch text. See docs/observability.md.
 enabled = false
-exporter = "console"   # finished spans as JSON on stderr
+exporter = "console"   # "console": spans as JSON on stderr; "otlp": OTLP/HTTP (Jaeger)
 service_name = "patchpilot"
+# otlp_endpoint = "http://localhost:4318/v1/traces"   # unset: OTEL_EXPORTER_OTLP_* env, then localhost
+export_timeout_s = 5.0     # per export request, retries included
+shutdown_timeout_s = 5.0   # longest a command's exit can wait to flush spans

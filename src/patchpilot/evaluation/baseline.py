@@ -169,7 +169,7 @@ class BaselineRunner:
             result = self._run(task_id, issue, ctx)
             run_span.set({"patchpilot.run_id": result.run_id, **agent_result_attributes(result)})
             if result.termination_reason is TerminationReason.MODEL_ERROR:
-                run_span.fail(result.termination_reason.value, result.termination_detail)
+                run_span.fail(result.termination_reason.value)
             return result
 
     def _run(self, task_id: str, issue: str, ctx: ToolContext) -> AgentResult:
@@ -209,7 +209,7 @@ class BaselineRunner:
             try:
                 response = self._provider.complete(request)
             except LLMError as exc:
-                llm_span.fail(exc.error_type, f"{exc.error_type}: {exc}")
+                llm_span.fail(exc.error_type)
                 return finish(TerminationReason.MODEL_ERROR, f"{exc.error_type}: {exc}", None)
             llm_span.set(
                 llm_response_attributes(

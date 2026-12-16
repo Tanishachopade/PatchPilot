@@ -1,0 +1,16 @@
+# Send PatchPilot traces to the local Jaeger from docker/observability.compose.yaml.
+#
+#   docker compose -f docker/observability.compose.yaml up -d --wait
+#   uv run patchpilot agent run ... --config configs/telemetry-otlp.toml
+#   then open http://localhost:16686 (service "patchpilot")
+#
+# Only the [telemetry] section is set; everything else keeps its default.
+[telemetry]
+enabled = true
+exporter = "otlp"
+service_name = "patchpilot"
+# The OTLP/HTTP traces endpoint published by the Compose file. Remove this line to
+# use OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / OTEL_EXPORTER_OTLP_ENDPOINT instead.
+otlp_endpoint = "http://localhost:4318/v1/traces"
+export_timeout_s = 5.0
+shutdown_timeout_s = 5.0

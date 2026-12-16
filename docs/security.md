@@ -12,7 +12,7 @@ This document describes what PatchPilot's sandbox and approval gate actually enf
 3. **The issue text.** It reaches the model and can contain instructions.
 4. **Files in a saved run directory** (`patch.diff`, `manifest.json`, `decisions.jsonl`) once they are on disk, since anything on disk can be edited.
 
-**Assets to protect:** the original repository (never modified), the host filesystem outside the working copy, host credentials and environment variables (including `ANTHROPIC_API_KEY`), the network, and the integrity of what a human approves.
+**Assets to protect:** the original repository (never modified), the host filesystem outside the working copy, host credentials and environment variables (including `ANTHROPIC_API_KEY` and `OPENROUTER_API_KEY`), the network, and the integrity of what a human approves.
 
 **Goals:**
 - the model can act only through the six tools, never a shell;
@@ -84,10 +84,30 @@ The image (`docker/sandbox.Dockerfile`) is `python:3.12-slim` pinned by digest, 
   The exact bytes are then written with `O_CREAT|O_EXCL|O_NOFOLLOW` (never overwriting, never through a symlink), and an `exported` record is appended.
 - PatchPilot never applies the patch to the original repository, never pushes, and never opens pull requests. The person applies the exported file themselves.
 
-### 2.6 Tracing (Phase 5)
-- Tracing is off by default. When on, spans carry identifiers, counts, durations, statuses and error types only: never prompts, issue text, tool arguments, file contents, test output, hidden test names or patch text (only the patch fingerprint). Strings are redacted like log lines and capped at 300 characters; exceptions are recorded without stack traces.
+### 2.6 Tracing, Jaeger and the dashboard (Phase 5)
+- Tracing is off by default; off means no exporter and no network traffic. When on, spans carry identifiers, counts, durations, statuses and error types only: never prompts, issue text, tool arguments, file contents, test output, hidden test names, patch text (only the patch fingerprint), error messages, termination details or file paths. This is enforced in the tracing wrapper: after redaction every string must be a short identifier token, otherwise it is exported as `[filtered]`; exceptions are recorded by type name only.
 - Trace context is not passed into the test container: the container still receives no host environment.
-- An instrumentation or export failure is logged and ignored; it cannot change a run's result. Details: `docs/observability.md`.
+- An instrumentation or export failure is logged and ignored; it cannot change a run's result. A collector that is down or hangs cannot delay a command's exit by more than the configured timeouts (default 5 s). The OTLP endpoint may not contain credentials, a query or a fragment.
+- The local Jaeger (`docker/observability.compose.yaml`) is pinned by digest, publishes its ports on 127.0.0.1 only, keeps traces in memory, and runs non-root with a read-only root filesystem, no capabilities and `no-new-privileges`. It has no authentication, so anyone with access to the machine's loopback interface can read the (non-sensitive) traces. It is separate from the sandbox: test containers still have no network.
+- The dashboard opens the result database read-only (SQLite `mode=ro` and `query_only`), never creates it, shows allow-listed fields only (no patch text, trajectories, evidence, hidden-test details, error messages, paths or reviewer notes), has no controls that change anything, binds to 127.0.0.1, receives no API key, and sends no usage statistics. Approval and export stay in the CLI. Trace links are validated and URL-encoded.
+- Details: `docs/observability.md`.
+
+### 2.7 Web backend (web Stage 2)
+Full description in `docs/web.md` §3–§7. In short:
+- Only `https://github.com/<owner>/<repo>` URLs are accepted (strict pattern; no credentials, ports, other hosts, query strings or encodings), checked before git runs.
+- The clone is anonymous and hardened: an allowlisted environment (no tokens, cloud credentials or API key), no system or global git config, https only, no redirects, no hooks, no submodules, no LFS downloads, object checks, and time, size and file-count limits.
+- A cloned repository is treated like any untrusted local repository: the agent works on a separate working copy, and its tests run only in the unchanged Docker sandbox. Web-job containers carry an extra `patchpilot.web-job` label (no isolation setting changes) so a restarted worker can remove leftovers without touching other runs.
+- Only the worker process holds the API keys (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`); the job records never contain them. The browser chooses a fixed, named model profile; every Anthropic or OpenRouter profile must set a cost limit, and a profile named `free` must use an OpenRouter `:free` model.
+- OpenRouter (`docs/providers.md`): the base URL is fixed in code, no fallback model or router is ever requested, and a charge reported for a `:free` model stops the run. Model output from OpenRouter is as untrusted as any other model output.
+- A submitted patch only reaches the existing review gate. Nothing is applied, committed or pushed.
+
+### 2.8 Web UI (web Stage 3)
+Full description in `docs/web.md` §8. In short:
+- `patchpilot web` binds 127.0.0.1 only, accepts only the Host names `localhost` and `127.0.0.1` (DNS rebinding), keeps CORS and XSRF protection on, shows no exception details in the browser, and sends no usage statistics.
+- Access token: random per start (256 bits), printed once in the terminal; the UI process receives only its SHA-256, in its environment (not on the command line). Without the token a browser session sees only the sign-in form; ten failures lock the session. The token is removed from the address bar after sign-in.
+- The UI process starts with an allow-listed environment (no API key, GitHub token, cloud credentials, proxies or `PYTHONPATH`) and refuses to run if a non-empty credential-like variable is present. It never runs an agent or repository code; the separately started worker does.
+- Approve, reject and export call the unchanged fingerprint-checked gate. The approve button is bound to the fingerprint of the patch on screen. Export writes a new file with a server-chosen name in the configured exports directory; no browser path, no overwrite, no download button, nothing applied, committed or pushed.
+- Untrusted text (patch, test names, error details, the issue) is shown only as plain text (code blocks, tables), never as Markdown or HTML. Model reasoning and tool arguments are never shown.
 
 ## 3. How the controls are tested
 - `tests/unit/test_safe_fs.py`: directory swapped for a symlink after the path check (read and write), symlinked parent on create, final symlink, FIFO, hard link to an outside file, atomic write, no setuid.
@@ -98,6 +118,8 @@ The image (`docker/sandbox.Dockerfile`) is `python:3.12-slim` pinned by digest, 
 - `tests/unit/test_docker_runner.py`: the exact command line, mounts, the seccomp check and image pinning.
 - `tests/integration/test_docker_sandbox.py`: the table in §2.3, against a real daemon.
 - `scripts/demo_review.sh` (run in CI): the full approval flow with the CLI.
+- `tests/unit/test_tracing*.py`: only safe tokens exported; error messages, paths and details absent from spans and from the OTLP payload; bounded shutdown with a hanging collector; tracing failures isolated. `tests/integration/test_jaeger.py` (CI `jaeger` job): the same against a real Jaeger.
+- `tests/unit/test_dashboard_*.py`: the database is never created or modified, writes are refused, sensitive columns never reach a view or the rendered page, unsafe link inputs give no link, the launcher binds to 127.0.0.1 and passes no API key.
 
 Mutation checks were used to confirm the security tests detect the bugs they target (see `PROJECT_STATUS.md`).
 
@@ -116,3 +138,4 @@ Mutation checks were used to confirm the security tests detect the bugs they tar
 - **A human can approve a harmful patch.** The gate ensures the approved bytes are exactly the exported bytes, not that they are correct or safe to run.
 - **POSIX only.** `safe_fs` relies on `O_NOFOLLOW`, `O_DIRECTORY` and `dir_fd`. Tested on Linux; macOS should work but is untested; native Windows is not supported (use WSL).
 - **Docker Desktop** (macOS/Windows) has different bind-mount and cgroup behaviour and is untested.
+- **Web backend.** The worker clones from github.com over the network and, for paid profiles, calls the Anthropic API. Anyone who can run code as the worker's OS user can read the jobs directory and the worker's environment. A cancel request waits for a test run already in progress. The web UI's token protects against other local pages and programs, not against processes running as the same OS user (they can read the UI's environment and the jobs directory).

@@ -14,8 +14,8 @@ from opentelemetry.trace import StatusCode
 from patchpilot.config import PatchPilotConfig, TelemetryConfig, load_config
 from patchpilot.observability import tracing
 from patchpilot.observability.tracing import (
+    FILTERED,
     MAX_SEQUENCE_ITEMS,
-    MAX_STRING_CHARS,
     configure_tracing,
     current_span,
     shutdown_tracing,
@@ -51,7 +51,7 @@ def test_telemetry_config_is_strict(tmp_path: Any) -> None:
     path.write_text("[telemetry]\nenabled = true\nendpoint = 'http://x'\n")
     with pytest.raises(Exception, match="endpoint"):
         load_config(path)
-    path.write_text("[telemetry]\nexporter = 'otlp'\n")  # not available before Stage 5B
+    path.write_text("[telemetry]\nexporter = 'zipkin'\n")  # only console and otlp exist
     with pytest.raises(Exception, match="exporter"):
         load_config(path)
 
@@ -142,15 +142,42 @@ def test_none_values_are_dropped_not_zeroed(spans: InMemorySpanExporter) -> None
     assert recorded == {"known": 0, "flag": False}
 
 
-def test_strings_are_redacted_and_capped(spans: InMemorySpanExporter) -> None:
-    with span("patchpilot.x", {"detail": f"bad key {KEY}", "long": "y" * 10_000}) as handle:
-        handle.set({"many": [f"n{i}" for i in range(100)]})
+def test_only_safe_tokens_are_exported(spans: InMemorySpanExporter) -> None:
+    free_text = {
+        "sentence": "AssertionError: expected 3 got 4",
+        "path": "/home/user/.ssh/id_rsa",
+        "relative": "src/app/settings.py",
+        "url": "https://example.com/x",
+        "long": "y" * 10_000,
+        "newline": "a\nb",
+        "empty": "",
+    }
+    safe = {
+        "run": "0123456789abcdef0123456789abcdef",
+        "task": "syn-textkit-slugify-001",
+        "model": "claude-opus-5-5",
+        "version": "agent-v1.2",
+    }
+    with span("patchpilot.x", {**free_text, **safe}) as handle:
+        handle.set({"many": [f"n{i}" for i in range(100)], "mixed": ["ok", "not ok"]})
+    recorded = attrs(one(spans.get_finished_spans(), "patchpilot.x"))
+    for key in free_text:
+        assert recorded[key] == FILTERED, key
+    for key, value in safe.items():
+        assert recorded[key] == value
+    assert len(recorded["many"]) == MAX_SEQUENCE_ITEMS
+    assert recorded["mixed"] == ("ok", FILTERED)
+    text = everything_recorded(spans.get_finished_spans())
+    for fragment in ("expected 3", ".ssh", "settings.py", "example.com", "yyyy"):
+        assert fragment not in text
+
+
+def test_secrets_are_removed_even_when_token_shaped(spans: InMemorySpanExporter) -> None:
+    with span("patchpilot.x", {"bare": KEY, "detail": f"bad key {KEY}"}) as handle:
         handle.event("e", {"msg": f"key={KEY}"})
     recorded = one(spans.get_finished_spans(), "patchpilot.x")
     assert KEY not in everything_recorded([recorded])
-    assert attrs(recorded)["detail"] == "bad key [REDACTED]"
-    assert len(attrs(recorded)["long"]) == MAX_STRING_CHARS
-    assert len(attrs(recorded)["many"]) == MAX_SEQUENCE_ITEMS
+    assert attrs(recorded)["bare"] == FILTERED
 
 
 def test_configured_secrets_are_redacted() -> None:
@@ -159,14 +186,16 @@ def test_configured_secrets_are_redacted() -> None:
         TelemetryConfig(enabled=True), exporter=exporter, secrets=["hunter2-plain-secret"]
     )
     try:
-        with span("patchpilot.x", {"detail": "token hunter2-plain-secret leaked"}):
+        with span("patchpilot.x", {"detail": "hunter2-plain-secret"}):
             pass
     finally:
         shutdown_tracing()
     assert "hunter2" not in everything_recorded(exporter.get_finished_spans())
 
 
-def test_exceptions_are_recorded_redacted_and_reraised(spans: InMemorySpanExporter) -> None:
+def test_exceptions_are_recorded_by_type_only_and_reraised(
+    spans: InMemorySpanExporter,
+) -> None:
     with pytest.raises(ValueError, match="boom"), span("patchpilot.x"):
         raise ValueError(f"boom with {KEY}")
     recorded = one(spans.get_finished_spans(), "patchpilot.x")
@@ -174,10 +203,10 @@ def test_exceptions_are_recorded_redacted_and_reraised(spans: InMemorySpanExport
     assert attrs(recorded)["error.type"] == "ValueError"
     (event,) = recorded.events
     assert event.name == "exception"
-    assert dict(event.attributes or {}) == {
-        "exception.type": "ValueError",
-        "exception.message": "boom with [REDACTED]",
-    }  # no stack trace
+    # Type only: no message (which can carry paths or values) and no stack trace.
+    assert dict(event.attributes or {}) == {"exception.type": "ValueError"}
+    assert recorded.status.description == "ValueError"
+    assert "boom" not in everything_recorded([recorded])
     assert KEY not in everything_recorded([recorded])
 
 

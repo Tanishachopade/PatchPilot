@@ -66,6 +66,19 @@ class NotFoundError(FatalLLMError):
     error_type = "not_found"
 
 
+class QuotaExceededError(FatalLLMError):
+    """A rate limit or quota that resets too late for retries within one run to help
+    (for example a daily cap on free models)."""
+
+    error_type = "quota_exceeded"
+
+
+class UnexpectedChargeError(FatalLLMError):
+    """The provider reported a charge for a model configured as free."""
+
+    error_type = "unexpected_charge"
+
+
 class RetriesExhaustedError(FatalLLMError):
     """Every retry of a transient failure also failed."""
 

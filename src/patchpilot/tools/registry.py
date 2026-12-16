@@ -132,12 +132,10 @@ class ToolRegistry:
     def execute(self, call: ValidatedCall, ctx: ToolContext) -> ToolExecution:
         """Run a validated call. Expected failures (`ToolError`) become structured
         results; any other exception is a PatchPilot bug and propagates."""
-        # The span records the tool name, call id and outcome; never the arguments
-        # or the output, which can contain repository content.
-        with span(
-            "patchpilot.tool.execute",
-            {"patchpilot.tool.name": call.tool.name, "patchpilot.tool.call_id": call.call_id},
-        ) as tool_span:
+        # The span records the tool name and outcome only: never the arguments or the
+        # output, which can contain repository content, and never the call id, which
+        # the model generates and which no trace lookup needs.
+        with span("patchpilot.tool.execute", {"patchpilot.tool.name": call.tool.name}) as tool_span:
             execution = self._execute(call, ctx)
             tool_span.set(
                 {
@@ -147,7 +145,7 @@ class ToolRegistry:
             )
             if execution.status == "error":
                 tool_span.set({"patchpilot.tool.fatal": execution.fatal})
-                tool_span.fail(execution.error_code or "tool_error", execution.error_message)
+                tool_span.fail(execution.error_code or "tool_error")
             return execution
 
     @staticmethod

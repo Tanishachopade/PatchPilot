@@ -1,0 +1,22 @@
+# Web profile "openrouter-free": a FREE model through OpenRouter (real calls, no charge).
+# The API key is read only from the worker's OPENROUTER_API_KEY environment variable; it
+# never goes in this file.
+#
+# Model: an exact OpenRouter model ID. Free models end in ":free". This one was checked
+# on 2026-12-16 against OpenRouter's public model list: prompt and completion price 0,
+# "tools" and "tool_choice" among its supported parameters, its endpoint up. Free
+# models come and go and their limits change: check again before relying on it, and
+# run `patchpilot llm check --config configs/web/openrouter-free.toml` after changing
+# it. To change it, edit `model` here AND add the new ID to configs/pricing.toml (with
+# its source); an unlisted model's cost is unknown, and the cost limit below then
+# stops the run after its first call. PatchPilot never falls back to another model.
+[llm]
+provider = "openrouter"
+model = "z-ai/glm-5.3:free"
+
+[agent]
+# Required for every profile that uses OpenRouter, free or not. The price table lists
+# this model at $0, so the limit is never reached by a free model; it stops the run
+# when a call's cost cannot be computed (for example a model the price table does not
+# list) and caps spending if the model is ever changed to a paid one.
+max_cost_usd = 0.05

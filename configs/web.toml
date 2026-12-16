@@ -1,0 +1,45 @@
+# PatchPilot web backend: job queue settings and the fixed list of model profiles.
+# The browser can only choose a profile by name; it never sends a model, provider or
+# limit. Secrets never go here: the worker reads ANTHROPIC_API_KEY and OPENROUTER_API_KEY
+# from its own environment, and the UI process never has them. See docs/web.md.
+
+[web]
+# Queue, job records, snapshots and working copies (created 0700). Keep it on a Linux
+# filesystem: on WSL, not below /mnt/<drive> (DrvFS), which Docker mounts badly.
+jobs_dir = "~/.local/state/patchpilot/web"
+max_active_jobs = 5              # queued + running; further submissions are refused
+poll_s = 1.0
+heartbeat_s = 5.0
+stale_after_s = 60.0             # a running job without a heartbeat this long has failed
+# Finished jobs are deleted this long after their last update or review decision, or
+# earlier, least recently active first, above max_total_bytes in total. Approved
+# patches that have not been exported are never deleted automatically; when only they
+# are left and the limit is reached, new submissions are refused instead.
+retention_days = 7.0
+max_total_bytes = 5368709120     # 5 GiB
+min_free_bytes = 1073741824      # refuse to start a job with less than 1 GiB free
+pricing = "configs/pricing.toml"
+# Approved patches are written here, to new files named by PatchPilot. Never inside
+# jobs_dir; nothing is ever applied, committed or pushed.
+exports_dir = "~/PatchPilot-exports"
+ui_port = 8502                   # the browser UI binds 127.0.0.1 only
+
+[web.clone]
+max_bytes = 209715200            # 200 MiB checked-out size, .git included
+max_files = 20000
+timeout_s = 180.0
+
+[[profiles]]
+name = "replay-demo"
+label = "Replay demo: scripted, no API calls (fits the sample repository only)"
+config = "configs/web/replay-demo.toml"
+
+[[profiles]]
+name = "claude-opus"
+label = "Claude Opus 5.5 via the Anthropic API (paid; cost-limited)"
+config = "configs/web/anthropic.toml"
+
+[[profiles]]
+name = "openrouter-free"
+label = "GLM 5.3 (free) via OpenRouter (no charge; rate-limited)"
+config = "configs/web/openrouter-free.toml"

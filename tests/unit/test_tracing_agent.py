@@ -19,7 +19,9 @@ from patchpilot.config import RetryConfig, TelemetryConfig
 from patchpilot.domain import TerminationReason
 from patchpilot.llm.pricing import ModelPrice, PriceTable
 from patchpilot.llm.retry import RetryingProvider
-from patchpilot.observability.tracing import configure_tracing, shutdown_tracing
+from patchpilot.llm.types import LLMRequest, LLMResponse
+from patchpilot.observability.attributes import model_identifier
+from patchpilot.observability.tracing import FILTERED, configure_tracing, shutdown_tracing
 from patchpilot.sandbox import docker_runner as dr
 from patchpilot.sandbox.workspace import Workspace
 from patchpilot.tools.base import ToolContext
@@ -172,6 +174,126 @@ def test_no_prompts_arguments_file_contents_or_patch_text_are_recorded(
 # -- failures and termination ------------------------------------------------------------
 
 
+# Token-shaped on purpose: the general safe-token check would let it through, so only
+# leaving the attribute out keeps it out of the trace.
+CALL_ID_MARKER = "toolu-call-id-marker-7f3a"
+
+
+def test_model_generated_tool_call_ids_are_not_exported(
+    spans: InMemorySpanExporter, ctx: ToolContext
+) -> None:
+    provider = replay(
+        step(tool("apply_edit", call_id=f"{CALL_ID_MARKER}-1", **FIX)),
+        step(tool("submit_patch", call_id=f"{CALL_ID_MARKER}-2", summary="Fix add")),
+    )
+    result = run(provider, ctx)
+    assert result.termination_reason is TerminationReason.PATCH_SUBMITTED
+    recorded = spans.get_finished_spans()
+    tool_spans = named(recorded, "patchpilot.tool.execute")
+    assert len(tool_spans) == 2
+    for tool_span in tool_spans:
+        tool_attrs = attrs(tool_span)
+        assert "patchpilot.tool.call_id" not in tool_attrs
+        # The useful tool metadata is still there.
+        assert tool_attrs["patchpilot.tool.name"] in {"apply_edit", "submit_patch"}
+        assert tool_attrs["patchpilot.tool.status"] == "ok"
+        assert isinstance(tool_attrs["patchpilot.tool.duration_s"], float)
+    assert CALL_ID_MARKER not in everything_recorded(recorded)
+
+
+class _ModelNamed:
+    """The replay provider, reporting `model` as the model of every response."""
+
+    def __init__(self, inner: Any, model: str) -> None:
+        self._inner = inner
+        self._model = model
+
+    @property
+    def name(self) -> str:
+        return str(self._inner.name)
+
+    def complete(self, request: LLMRequest) -> LLMResponse:
+        response: LLMResponse = self._inner.complete(request)
+        return response.model_copy(update={"model": self._model})
+
+
+def _run_reporting_model(ctx: ToolContext, model: str, **kwargs: Any) -> AgentResult:
+    provider = replay(step(tool("apply_edit", **FIX)), step(tool("submit_patch", summary="s")))
+    return run(_ModelNamed(provider, model), ctx, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "AKIAIOSFODNN7EXAMPLE",  # access-key-id shaped: upper case
+        "ghp_aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5",  # token-shaped, mixed case
+        "a1b2c3d4e5f6a7b8c9d0",  # long random alphanumeric run
+        "550e8400-e29b-41d4-a716-446655440000",  # a UUID
+        "https://internal.example/models/x",  # a URL
+        "model for ACME project, ticket 4711",  # free text
+        "m" * 65,  # too long
+    ],
+)
+def test_arbitrary_model_strings_never_reach_the_trace(
+    spans: InMemorySpanExporter, ctx: ToolContext, model: str
+) -> None:
+    result = _run_reporting_model(ctx, model)
+    assert result.model == model  # the run itself keeps the real value
+    recorded = spans.get_finished_spans()
+    for name in ("patchpilot.llm.request", "patchpilot.agent.run"):
+        for recorded_span in named(recorded, name):
+            # Filtered, not dropped: the trace still shows a model was reported.
+            assert attrs(recorded_span)["patchpilot.llm.model"] == FILTERED
+    assert model not in everything_recorded(recorded)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-opus-5-5",
+        "claude-sonnet-4-5-20250929",
+        "us.anthropic.claude-opus-4-1-20250805-v1:0",
+        "replay",
+    ],
+)
+def test_model_identifiers_and_model_metadata_are_kept(
+    spans: InMemorySpanExporter, ctx: ToolContext, model: str
+) -> None:
+    price = ModelPrice(
+        input_per_mtok=1.0, output_per_mtok=2.0, source="test", retrieved=date(2026, 1, 1)
+    )
+    _run_reporting_model(ctx, model, prices=PriceTable(models={model: price}))
+    recorded = spans.get_finished_spans()
+    request = attrs(named(recorded, "patchpilot.llm.request")[0])
+    assert request["patchpilot.llm.model"] == model
+    assert request["patchpilot.llm.provider"] == "replay"
+    assert request["patchpilot.llm.usage.input_tokens"] == 100
+    assert request["patchpilot.llm.cost_usd"] == pytest.approx(100 / 1e6 + 20 / 1e6)
+    root = attrs(one(recorded, "patchpilot.agent.run"))
+    assert root["patchpilot.llm.model"] == model
+    assert root["patchpilot.metrics.cost_usd"] is not None
+
+
+def test_a_model_shaped_configured_secret_is_still_redacted(ctx: ToolContext) -> None:
+    """The model filter adds to the secret redaction; it does not replace it."""
+    secret = "hunter-two-secret"
+    assert model_identifier(secret) == secret  # model-shaped, so only redaction stops it
+    exporter = InMemorySpanExporter()
+    assert configure_tracing(TelemetryConfig(enabled=True), exporter=exporter, secrets=[secret])
+    try:
+        _run_reporting_model(ctx, secret)
+    finally:
+        shutdown_tracing()
+    recorded = exporter.get_finished_spans()
+    assert attrs(one(recorded, "patchpilot.agent.run"))["patchpilot.llm.model"] == FILTERED
+    assert secret not in everything_recorded(recorded)
+
+
+def test_a_missing_model_is_unavailable_not_filtered() -> None:
+    assert model_identifier(None) is None
+    assert model_identifier("") is None
+
+
 def test_provider_error_marks_llm_and_run_spans(
     spans: InMemorySpanExporter, ctx: ToolContext
 ) -> None:
@@ -233,10 +355,12 @@ def test_invalid_and_unknown_tool_calls_are_step_events(
     first_step = named(finished, "patchpilot.agent.step")[0]
     rejected = [dict(e.attributes or {}) for e in first_step.events]
     assert [(e["patchpilot.tool.name"], e["error.type"]) for e in rejected] == [
-        ("shell", "unknown_tool"), ("read_file", "invalid_arguments"),
+        ("unknown", "unknown_tool"), ("read_file", "invalid_arguments"),
     ]  # fmt: skip
     assert attrs(first_step)["patchpilot.decision.rejected"] == 2
-    assert attrs(first_step)["patchpilot.decision.tools"] == ("shell", "read_file")
+    # The model chooses tool names, so unregistered ones are recorded as "unknown".
+    assert attrs(first_step)["patchpilot.decision.tools"] == ("unknown", "read_file")
+    assert "shell" not in everything_recorded(finished)
     assert children(finished, first_step) == [named(finished, "patchpilot.llm.request")[0]]
     assert "rm -rf" not in everything_recorded(finished)
 
@@ -348,3 +472,46 @@ def test_docker_preflight_failure_is_recorded(spans: InMemorySpanExporter, tmp_p
     test_span = one(spans.get_finished_spans(), "patchpilot.tests.run")
     assert test_span.status.status_code is StatusCode.ERROR
     assert attrs(test_span)["error.type"] == "TestRunnerError"
+
+
+# -- structured attributes only (Stage 5B) ----------------------------------------------
+
+
+def test_error_messages_paths_and_details_are_never_exported(
+    spans: InMemorySpanExporter, ctx: ToolContext
+) -> None:
+    """Every failure path at once: a tool error naming a path, an unknown tool whose
+    name is a path, a provider error and a termination detail. Only structured
+    values (types, reasons, statuses) may reach the spans."""
+    provider = replay(
+        step(tool("read_file", path="secret_dir/missing_file.py")),
+        step(tool("/etc/passwd", x=1)),
+        {"kind": "error", "error": "authentication"},
+    )
+    result = run(provider, ctx)
+    assert result.termination_reason is TerminationReason.MODEL_ERROR
+    assert result.termination_detail  # the detail exists in the result record...
+    finished = spans.get_finished_spans()
+    recorded = everything_recorded(finished)
+    assert result.termination_detail not in recorded  # ...but is not traced
+    tool_error = result.steps[0].tool_calls[0].error_message
+    assert tool_error and tool_error not in recorded
+    for fragment in ("secret_dir", "missing_file", "/etc/passwd", "passwd"):
+        assert fragment not in recorded, fragment
+    root = one(finished, "patchpilot.agent.run")
+    assert "patchpilot.termination_detail" not in attrs(root)
+    assert root.status.description == "model_error"
+    for s in finished:
+        for e in s.events:
+            assert "patchpilot.detail" not in dict(e.attributes or {})
+            assert "exception.message" not in dict(e.attributes or {})
+
+
+def test_docker_runner_note_is_not_exported(spans: InMemorySpanExporter, tmp_path: Path) -> None:
+    fake = FakeProcesses(run_result=_result(None, timed_out=True))
+    result = _runner(fake, test_timeout_s=7).run(tmp_path, [])
+    assert result.note  # the human-readable note stays in the result
+    test_span = one(spans.get_finished_spans(), "patchpilot.tests.run")
+    assert test_span.status.description == "timeout"
+    assert result.note not in everything_recorded([test_span])
+    assert "patchpilot.sandbox.image" not in attrs(test_span)

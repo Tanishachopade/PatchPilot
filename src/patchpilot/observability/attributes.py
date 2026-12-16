@@ -8,9 +8,10 @@ a value that was not measured is returned as `None`, which `SpanHandle.set` drop
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
-from patchpilot.observability.tracing import AttributeValue
+from patchpilot.observability.tracing import FILTERED, AttributeValue
 
 if TYPE_CHECKING:  # type-only imports: the sandbox and agent modules import this one
     from patchpilot.agent.result import AgentResult
@@ -19,11 +20,36 @@ if TYPE_CHECKING:  # type-only imports: the sandbox and agent modules import thi
 
 Attrs = dict[str, AttributeValue | None]
 
+# A model name comes from configuration (any string) or from the provider's
+# response, so it is exported only if it has the shape of a model identifier, such
+# as `claude-opus-5-5`, `claude-sonnet-4-5-20250929`, `us.anthropic.claude-opus-4-1-v1:0`
+# or `replay`: lowercase, starting with a letter, separator-delimited segments of at
+# most 12 characters, where a segment mixing letters and digits (`v1`, `4o`) has at
+# most 4. This rejects the shapes credentials and random IDs usually have (upper or
+# mixed case, long alphanumeric runs). Everything else is exported as `FILTERED`.
+_MODEL_SHAPE = re.compile(r"[a-z][a-z0-9]*(?:[-._:@][a-z0-9]+)*")
+_MODEL_SEGMENT = re.compile(r"[-._:@]")
+MAX_MODEL_CHARS = 64
+
+
+def model_identifier(value: str | None) -> str | None:
+    """`value` if it looks like a model identifier, `FILTERED` if it does not, and
+    `None` (unavailable) if there is no model name at all."""
+    if not value:
+        return None
+    if len(value) > MAX_MODEL_CHARS or not _MODEL_SHAPE.fullmatch(value):
+        return FILTERED
+    for segment in _MODEL_SEGMENT.split(value):
+        mixed = any(c.isalpha() for c in segment) and any(c.isdigit() for c in segment)
+        if len(segment) > 12 or (mixed and len(segment) > 4):
+            return FILTERED
+    return value
+
 
 def llm_response_attributes(response: LLMResponse, cost_usd: float | None) -> Attrs:
     usage = response.usage
     return {
-        "patchpilot.llm.model": response.model,
+        "patchpilot.llm.model": model_identifier(response.model),
         "patchpilot.llm.stop_reason": response.stop_reason.value,
         "patchpilot.llm.attempts": response.attempts,
         # Each token attribute is present only if the provider reported it.
@@ -43,9 +69,8 @@ def agent_result_attributes(result: AgentResult) -> Attrs:
     # sum would silently undercount, so the totals are left unavailable.
     usage_complete = m.steps > 0 and m.calls_without_usage == 0
     attrs: Attrs = {
-        "patchpilot.llm.model": result.model,
+        "patchpilot.llm.model": model_identifier(result.model),
         "patchpilot.termination_reason": result.termination_reason.value,
-        "patchpilot.termination_detail": result.termination_detail,
         "patchpilot.outcome": result.outcome.value,
         "patchpilot.metrics.steps": m.steps,
         "patchpilot.metrics.tool_calls": m.tool_calls,

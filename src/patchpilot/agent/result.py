@@ -9,7 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from patchpilot.domain import Outcome, TerminationReason
 from patchpilot.llm.types import StopReason, Usage
+from patchpilot.sandbox.docker_runner import TestCounts, TestStatus
 from patchpilot.tools.base import Submission
+
+MAX_SUMMARY_FAILING_TESTS = 50
 
 
 class _Record(BaseModel):
@@ -21,6 +24,19 @@ class AgentTask(_Record):
     issue: str = Field(min_length=1, max_length=50_000)
 
 
+class TestSummary(_Record):
+    """What a `run_tests` call found, kept with the call so a run's test history can be
+    reviewed later. Structured fields only: the output tail goes to the model, not here."""
+
+    status: TestStatus
+    exit_code: int | None
+    counts: TestCounts | None
+    failing_tests: list[str] = Field(max_length=MAX_SUMMARY_FAILING_TESTS)
+    # True when more failing tests were reported than are listed.
+    failing_tests_truncated: bool = False
+    duration_s: float
+
+
 class ToolCallRecord(_Record):
     call_id: str
     tool: str
@@ -30,6 +46,8 @@ class ToolCallRecord(_Record):
     error_code: str | None = None
     error_message: str | None = None
     duration_s: float | None = None
+    # Set for successful run_tests calls only.
+    test_summary: TestSummary | None = None
 
 
 class StepRecord(_Record):

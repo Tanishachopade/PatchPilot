@@ -1,6 +1,7 @@
 # Price table used for cost ESTIMATES (USD per million tokens).
-# Every entry records where its numbers came from. Verify against Anthropic's
-# official pricing page before publishing any cost figure.
+# Every entry records where its numbers came from. Verify against the provider's
+# official pricing page before publishing any cost figure. OpenRouter entries use the
+# exact OpenRouter model ID as the key (quoted, because it contains "/" and ":").
 # A model not listed here gets an "unavailable" cost, never a guessed one.
 # cache_write_per_mtok is omitted because the source did not state it; a call that
 # writes to the prompt cache therefore gets an "unavailable" cost.
@@ -18,3 +19,13 @@ output_per_mtok = 10.00
 cache_read_per_mtok = 0.10
 source = "Anthropic Claude API reference (claude-api skill), model table cached 2026-11-03"
 retrieved = 2026-12-10
+
+# OpenRouter free model. Its listing states prompt = 0 and completion = 0 USD and no
+# separate cache prices, so cached prompt tokens are billed at the prompt rate (0).
+[models."z-ai/glm-5.3:free"]
+input_per_mtok = 0.0
+output_per_mtok = 0.0
+cache_write_per_mtok = 0.0
+cache_read_per_mtok = 0.0
+source = "OpenRouter models API (GET https://openrouter.ai/api/v1/models and the model's /endpoints): pricing prompt=0, completion=0"
+retrieved = 2026-12-16

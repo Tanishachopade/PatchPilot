@@ -137,7 +137,7 @@ def test_redactor_failure_in_fail_sets_an_error_without_description_and_continue
 ) -> None:
     progress = []
     with span("patchpilot.x") as handle:
-        handle.fail("model_error", f"authentication failed for {SENSITIVE}")
+        handle.fail(f"model_error-{SENSITIVE}")
         progress.append("after fail")
     assert progress == ["after fail"]
     recorded = one(broken_redactor.get_finished_spans(), "patchpilot.x")

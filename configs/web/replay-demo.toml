@@ -1,0 +1,5 @@
+# Web profile "replay-demo": the scripted agent_demo run. Makes no API calls. The script
+# only fits tests/fixtures/sample_repo (its expect checks stop it on anything else).
+[llm]
+provider = "replay"
+replay_script = "configs/replay/agent_demo.json"

@@ -306,7 +306,7 @@ class EvaluationRunner:
                 )  # fmt: skip
                 run_span.set({"patchpilot.eval.primary_failure": finished.primary_failure})
                 if finished.error:
-                    run_span.fail("environment_failure", finished.error)
+                    run_span.fail("environment_failure")
             run_span.set({"patchpilot.eval.outcome": outcome})
         if self._on_run is not None:
             self._on_run(plan, outcome)

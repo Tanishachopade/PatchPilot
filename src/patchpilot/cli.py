@@ -4,6 +4,7 @@ Commands:
   patchpilot version
   patchpilot config show [--config PATH]
   patchpilot llm smoke --script PATH [--config PATH] [--pricing PATH]
+  patchpilot llm check --config PATH [--pricing PATH] [--allow-paid]
   patchpilot agent run --repo PATH --issue-file PATH [--script PATH] [--config PATH]
                        [--save-dir DIR]
   patchpilot review show RUN_DIR
@@ -16,12 +17,16 @@ The smoke command drives the replay provider through the same factory-style
 wiring (retry wrapper, request/response types, cost estimation) that the agent
 will use. It runs no tools: tool calls in the script are answered with a fixed
 "not implemented in Phase 1" tool result.
+
+`llm check` is the one command that deliberately makes a real model call: a single
+small request offering one tool, to confirm that the API key works, the model is
+available and the model calls tools. It refuses to make a paid call unless
+`--allow-paid` is given (OpenRouter models ending in ":free" are not paid).
 """
 
 from __future__ import annotations
 
 import json
-import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -29,13 +34,15 @@ from typing import Annotated
 import typer
 
 from patchpilot import __version__
-from patchpilot.agent.loop import AgentRunner
 from patchpilot.agent.result import AgentResult, AgentTask
+from patchpilot.agent.service import price_table_or_empty, run_agent
 from patchpilot.config import (
     ANTHROPIC_API_KEY_ENV,
+    OPENROUTER_API_KEY_ENV,
     ConfigError,
     PatchPilotConfig,
     get_anthropic_api_key,
+    get_openrouter_api_key,
     known_secrets,
     load_config,
 )
@@ -43,6 +50,7 @@ from patchpilot.domain import TerminationReason
 from patchpilot.eval_cli import eval_app
 from patchpilot.llm.errors import LLMError
 from patchpilot.llm.factory import create_provider
+from patchpilot.llm.openrouter_provider import is_free_model
 from patchpilot.llm.pricing import PriceTable, estimate_cost_usd, load_price_table
 from patchpilot.llm.replay import ReplayProvider, load_replay_script
 from patchpilot.llm.retry import RetryingProvider
@@ -53,6 +61,7 @@ from patchpilot.llm.types import (
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
+    ToolSpec,
 )
 from patchpilot.log import configure_logging
 from patchpilot.observability.tracing import tracing_session
@@ -61,8 +70,6 @@ from patchpilot.review.store import ReviewError, RunStore
 from patchpilot.sandbox.docker_runner import DockerTestRunner
 from patchpilot.sandbox.patch import PatchPolicyError, validate_patch
 from patchpilot.sandbox.workspace import Workspace, WorkspaceError
-from patchpilot.tools.base import ToolContext
-from patchpilot.tools.registry import build_registry
 
 app = typer.Typer(no_args_is_help=True, help="PatchPilot: evaluated AI issue-resolution agent.")
 config_app = typer.Typer(no_args_is_help=True, help="Inspect configuration.")
@@ -76,6 +83,96 @@ review_app = typer.Typer(
 )
 app.add_typer(review_app, name="review")
 app.add_typer(eval_app, name="eval")
+
+
+@app.command()
+def dashboard(
+    db: Annotated[
+        Path, typer.Option(help="Evaluation result database (read only; never created).")
+    ] = Path("results/evaluations.sqlite3"),
+    runs_dir: Annotated[
+        Path | None, typer.Option(help="Also list runs saved with `agent run --save-dir`.")
+    ] = None,
+    jaeger_url: Annotated[
+        str | None, typer.Option(help="Jaeger UI base URL, e.g. http://localhost:16686.")
+    ] = None,
+    service: Annotated[str, typer.Option(help="Service name the traces use.")] = "patchpilot",
+    port: Annotated[int, typer.Option(help="Local port (the server binds 127.0.0.1).")] = 8501,
+) -> None:
+    """Open the read-only observability dashboard (needs the `dashboard` extra)."""
+    from patchpilot.dashboard import launch
+
+    if not launch.streamlit_installed():
+        typer.echo(
+            "The dashboard needs Streamlit: install it with `uv sync --extra dashboard`.",
+            err=True,
+        )
+        raise typer.Exit(2)
+    try:
+        command = launch.build_command(db, runs_dir, jaeger_url, service, port)
+    except launch.DashboardError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(f"PatchPilot dashboard on http://127.0.0.1:{port} (Ctrl-C to stop)")
+    raise typer.Exit(launch.launch(command))
+
+
+@app.command()
+def web(
+    web_config: Annotated[
+        Path, typer.Option(help="Web settings and model profiles (TOML).")
+    ] = Path("configs/web.toml"),
+    db: Annotated[
+        Path, typer.Option(help="Evaluation result database for the Observability pages.")
+    ] = Path("results/evaluations.sqlite3"),
+    runs_dir: Annotated[
+        Path | None, typer.Option(help="Also list runs saved with `agent run --save-dir`.")
+    ] = None,
+    jaeger_url: Annotated[
+        str | None, typer.Option(help="Jaeger UI base URL, e.g. http://localhost:16686.")
+    ] = None,
+    service: Annotated[str, typer.Option(help="Service name the traces use.")] = "patchpilot",
+    port: Annotated[
+        int | None, typer.Option(help="Local port (default: ui_port from the web config).")
+    ] = None,
+) -> None:
+    """Open the web UI: Agent Workspace and the read-only dashboard (needs the
+    `dashboard` extra). Binds 127.0.0.1 only and requires the access token printed
+    here. Start `patchpilot worker` separately to run the queued jobs."""
+    from patchpilot.dashboard import launch as dashboard_launch
+    from patchpilot.web import auth
+    from patchpilot.web import launch as web_launch
+    from patchpilot.web.config import load_web_config, open_job_store
+    from patchpilot.web.jobs import JobError
+
+    if not dashboard_launch.streamlit_installed():
+        typer.echo(
+            "The web UI needs Streamlit: install it with `uv sync --extra dashboard`.", err=True
+        )
+        raise typer.Exit(2)
+    try:
+        settings = load_web_config(web_config).web
+        open_job_store(settings)  # create the jobs directory now; fail early if unusable
+        chosen = settings.ui_port if port is None else port
+        command = web_launch.build_command(
+            web_config=web_config,
+            db=db,
+            runs_dir=runs_dir,
+            jaeger_url=jaeger_url,
+            service=service,
+            port=chosen,
+        )
+    except (ConfigError, JobError, OSError, web_launch.LaunchError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    token = auth.new_token()
+    env = web_launch.child_environment(auth.token_hash(token))
+    typer.echo("PatchPilot web UI (localhost only). Open this sign-in link in your browser:")
+    typer.echo(f"  {web_launch.sign_in_url(chosen, token)}")
+    typer.echo("The token is new for every start; keep it private. Ctrl-C stops the UI.")
+    typer.echo(f"Start the worker separately: patchpilot worker --web-config {web_config}")
+    raise typer.Exit(web_launch.launch(command, env))
+
 
 ConfigOption = Annotated[
     Path | None, typer.Option("--config", "-c", help="TOML config file (default: built-ins).")
@@ -102,10 +199,16 @@ def version() -> None:
 def config_show(config: ConfigOption = None) -> None:
     """Print the effective configuration as JSON. Secrets are never printed."""
     cfg = _load_or_exit(config)
-    key_state = "set" if get_anthropic_api_key() is not None else "not set"
+
+    def state(present: bool) -> str:
+        return "set" if present else "not set"
+
     payload = {
         "config": cfg.model_dump(mode="json"),
-        "credentials": {ANTHROPIC_API_KEY_ENV: key_state},
+        "credentials": {
+            ANTHROPIC_API_KEY_ENV: state(get_anthropic_api_key() is not None),
+            OPENROUTER_API_KEY_ENV: state(get_openrouter_api_key() is not None),
+        },
     }
     typer.echo(json.dumps(payload, indent=2))
 
@@ -194,6 +297,108 @@ def llm_smoke(
     )
 
 
+_CHECK_TOOL = ToolSpec(
+    name="report_status",
+    description="Report that tool calling works. Call it with status 'ok'.",
+    input_schema={
+        "type": "object",
+        "properties": {"status": {"type": "string", "enum": ["ok"]}},
+        "required": ["status"],
+        "additionalProperties": False,
+    },
+)
+_CHECK_MAX_OUTPUT_TOKENS = 2048
+_CHECK_HINTS = {
+    "authentication": "The API key was rejected: check the key in the environment variable.",
+    "permission_denied": "The account may not use this model, or it has no credits for it.",
+    "not_found": "The model is unavailable, or none of its endpoints supports tool calling.",
+    "rate_limit": "The rate limit is reached: wait and try again.",
+    "quota_exceeded": "The rate limit or daily quota is used up: wait until it resets.",
+    "retries_exhausted": "Every retry failed (often a rate limit on free models): try later.",
+    "unexpected_charge": "A model configured as free was charged: check the model ID.",
+}
+
+
+def _is_paid(cfg: PatchPilotConfig) -> bool:
+    return not (cfg.llm.provider == "openrouter" and is_free_model(cfg.llm.model))
+
+
+@llm_app.command("check")
+def llm_check(
+    config: Annotated[Path, typer.Option(help="PatchPilot config naming the provider and model.")],
+    pricing: Annotated[Path, typer.Option(help="Price table (TOML) for cost estimates.")] = Path(
+        "configs/pricing.toml"
+    ),
+    allow_paid: Annotated[
+        bool, typer.Option("--allow-paid", help="Allow the check to make one paid call.")
+    ] = False,
+) -> None:
+    """Make ONE real model call that offers a tool: checks the key, model and tool calling."""
+    cfg = _load_or_exit(config)
+    configure_logging(cfg.logging.level, secrets=known_secrets())
+    if cfg.llm.provider == "replay":
+        typer.echo("error: llm check tests a real provider; this config uses replay", err=True)
+        raise typer.Exit(code=2)
+    if _is_paid(cfg) and not allow_paid:
+        typer.echo(
+            f"error: model '{cfg.llm.model}' ({cfg.llm.provider}) is paid; "
+            "pass --allow-paid to make one paid call",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    llm = cfg.llm.model_copy(
+        update={"max_output_tokens": min(cfg.llm.max_output_tokens, _CHECK_MAX_OUTPUT_TOKENS)}
+    )
+    try:
+        provider = create_provider(llm)
+    except (ConfigError, LLMError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    request = LLMRequest(
+        system="You are checking that tool calling works. Answer only by calling the tool.",
+        messages=[
+            Message(
+                role="user",
+                content=[TextBlock(text="Call the report_status tool with status 'ok'.")],
+            )
+        ],
+        tools=[_CHECK_TOOL],
+    )
+    typer.echo(f"provider: {provider.name} | model: {llm.model}")
+    try:
+        response = provider.complete(request)
+    except LLMError as exc:
+        typer.echo(f"FAILED ({exc.error_type}): {exc}", err=True)
+        hint = _CHECK_HINTS.get(exc.error_type)
+        if hint:
+            typer.echo(f"hint: {hint}", err=True)
+        raise typer.Exit(code=1) from exc
+    usage = response.usage
+    cost = estimate_cost_usd(usage, response.model, price_table_or_empty(pricing))
+    typer.echo(
+        f"response: model={response.model} stop_reason={response.stop_reason.value} "
+        f"attempts={response.attempts} input_tokens={_format(usage.input_tokens)} "
+        f"output_tokens={_format(usage.output_tokens)} est_cost_usd={_format(cost, '.6f')}"
+    )
+    calls = [c for c in response.tool_calls if c.name == _CHECK_TOOL.name]
+    if not calls:
+        typer.echo(
+            "FAILED (no_tool_call): the model answered without calling the tool, so it "
+            "cannot drive PatchPilot's tools reliably; choose another model",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    if calls[0].arguments != {"status": "ok"}:
+        typer.echo("WARNING: the tool was called, but with unexpected arguments", err=True)
+    if cost is None:
+        typer.echo(
+            f"WARNING: no price for '{response.model}' in {pricing}; a run with a cost "
+            "limit stops after the first call until the price table lists it",
+            err=True,
+        )
+    typer.echo("OK: the key works, the model is available and it calls tools")
+
+
 def _print_agent_result(result: AgentResult) -> None:
     for step in result.steps:
         typer.echo(
@@ -267,7 +472,7 @@ def agent_run(
         except (OSError, ValueError, ConfigError, LLMError) as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(code=2) from exc
-        table = load_price_table(pricing) if pricing.exists() else PriceTable()
+        table = price_table_or_empty(pricing)
         try:
             workspace = Workspace.create(repo)
         except (OSError, WorkspaceError) as exc:
@@ -275,13 +480,14 @@ def agent_run(
             raise typer.Exit(code=2) from exc
         try:
             typer.echo(f"provider: {provider.name} | working copy: {workspace.root}")
-            ctx = ToolContext(
-                workspace=workspace,
+            result = run_agent(
+                cfg,
+                provider,
+                task,
+                workspace,
                 test_runner=DockerTestRunner(cfg.sandbox),
-                rg_binary=shutil.which("rg"),
+                price_table=table,
             )
-            runner = AgentRunner(provider, build_registry(), cfg.agent, price_table=table)
-            result = runner.run(task, ctx)
             _print_agent_result(result)
             if json_out is not None:
                 json_out.write_text(result.model_dump_json(indent=2), encoding="utf-8")
@@ -296,6 +502,67 @@ def agent_run(
                 workspace.cleanup()
         if result.termination_reason is not TerminationReason.PATCH_SUBMITTED:
             raise typer.Exit(code=1)
+
+
+@app.command()
+def worker(
+    web_config: Annotated[
+        Path, typer.Option(help="Web settings and model profiles (TOML).")
+    ] = Path("configs/web.toml"),
+    config: ConfigOption = None,
+    until_idle: Annotated[
+        bool, typer.Option(help="Exit once the queue is empty instead of waiting for jobs.")
+    ] = False,
+) -> None:
+    """Run queued web jobs, one at a time. The only web process that holds the API key.
+
+    --config supplies logging, telemetry and the Docker binary; each job runs with the
+    config of the model profile it selected. Ctrl-C cancels the job in progress and exits.
+    """
+    import os
+    import signal
+    import tempfile
+    import threading
+
+    from patchpilot.web.config import load_profiles, load_web_config, open_job_store
+    from patchpilot.web.jobs import JobError
+    from patchpilot.web.worker import Worker
+
+    cfg = _load_or_exit(config)
+    try:
+        web = load_web_config(web_config)
+        profiles = load_profiles(web)
+        store = open_job_store(web.web)
+    except (ConfigError, JobError, OSError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    lock = store.try_worker_lock()
+    if lock is None:
+        typer.echo(f"error: another worker is already running for {store.root}", err=True)
+        raise typer.Exit(code=2)
+    configure_logging(cfg.logging.level)
+    # Working copies and test-output directories go below the jobs directory, so a
+    # restarted worker can remove what a crashed one left behind (and nothing else).
+    tempfile.tempdir = str(store.tmp_dir)
+    stop = threading.Event()
+    runner = Worker(store, web, profiles, docker_binary=cfg.sandbox.docker_binary)
+
+    def on_signal(signum: int, _frame: object) -> None:
+        stop.set()
+        runner.cancel_current()
+
+    previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+    typer.echo(f"worker: jobs in {store.root} | profiles: {', '.join(web.profile_names)}")
+    try:
+        with tracing_session(cfg.telemetry, secrets=known_secrets()), runner.beacon():
+            runner.start()
+            runner.serve(stop, until_idle=until_idle)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        tempfile.tempdir = None
+        os.close(lock)
+    typer.echo("worker: stopped")
 
 
 RunDirArg = Annotated[Path, typer.Argument(help="Run directory created by 'agent run --save-dir'.")]

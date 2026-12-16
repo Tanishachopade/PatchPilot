@@ -7,11 +7,13 @@ Design rules (docs/observability.md explains them in full):
 * **Tracing can never break a run.** Every call into OpenTelemetry goes through
   `_safely`, which logs and swallows instrumentation errors. Exceptions raised by
   the *traced code* are never swallowed: they are recorded and re-raised.
-* **Only safe metadata.** Callers pass identifiers, counts, durations, statuses and
-  error types. Prompts, issue text, file contents, tool arguments and patch text
-  are never recorded. Every string attribute is passed through the same secret
-  redaction used for logs and is length-capped; exception messages are redacted
-  and no stack traces are recorded.
+* **Only safe structured metadata.** Callers pass identifiers, counts, durations,
+  statuses and error types. Prompts, issue text, file contents, tool arguments,
+  patch text, error messages and free-form details are never recorded. This is
+  enforced here, not only by convention: every string value is redacted and must
+  then be a short identifier token (`SAFE_TOKEN`); anything else (a sentence, a
+  file path, a URL) is replaced by `FILTERED`. Exceptions are recorded by type
+  name only: no message and no stack trace.
 * **Unavailable is not zero.** `None` values are dropped, so an attribute that the
   provider did not report is absent from the span rather than set to 0.
 
@@ -23,7 +25,9 @@ set-only-once global, and nothing else in the process is affected.
 from __future__ import annotations
 
 import logging
+import re
 import sys
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import Token
@@ -48,9 +52,13 @@ from patchpilot.log import SecretRedactionFilter
 logger = logging.getLogger(__name__)
 
 TRACER_NAME = "patchpilot"
-# Long enough for an error summary or a termination detail, short enough that a
-# span can never carry a meaningful slice of a file or a prompt.
-MAX_STRING_CHARS = 300
+# The only shape a string attribute may have: an identifier such as a run id, a
+# task id, a model name, an enum value or a SHA-256. No spaces (so no sentences or
+# messages) and no slashes (so no file paths or URLs).
+SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}")
+# What replaces a string that is not a safe token. It is not itself a safe token,
+# so it can never be confused with a real value.
+FILTERED = "[filtered]"
 MAX_SEQUENCE_ITEMS = 20
 
 AttributeValue = str | bool | int | float | Sequence[str]
@@ -61,6 +69,7 @@ Attributes = Mapping[str, AttributeValue | None]
 class _State:
     provider: TracerProvider | None = None
     tracer: trace.Tracer | None = None
+    shutdown_timeout_s: float = 5.0
     redactor: SecretRedactionFilter = field(default_factory=SecretRedactionFilter)
     # Kinds of telemetry failure already reported at WARNING in this session.
     reported: set[str] = field(default_factory=set)
@@ -113,13 +122,19 @@ def _clean_attributes(attributes: Attributes) -> dict[str, AttributeValue]:
     return cleaned
 
 
+def safe_token(value: str) -> str:
+    """`value` if it is a safe identifier token, otherwise `FILTERED`. Redaction runs
+    first, so a secret that happens to look like a token is still removed."""
+    redacted = _state.redactor.redact(value)
+    return redacted if SAFE_TOKEN.fullmatch(redacted) else FILTERED
+
+
 def _clean(value: AttributeValue) -> AttributeValue:
-    redact = _state.redactor.redact
     if isinstance(value, str):
-        return redact(value)[:MAX_STRING_CHARS]
+        return safe_token(value)
     if isinstance(value, bool | int | float):
         return value
-    return [redact(str(v))[:MAX_STRING_CHARS] for v in list(value)[:MAX_SEQUENCE_ITEMS]]
+    return [safe_token(str(v)) for v in list(value)[:MAX_SEQUENCE_ITEMS]]
 
 
 class SpanHandle:
@@ -157,29 +172,31 @@ class SpanHandle:
         except Exception as exc:
             _report("add a span event", exc)
 
-    def fail(self, error_type: str, description: str | None = None) -> None:
-        """Mark the operation as failed (shown as an error in trace viewers)."""
+    def fail(self, error_type: str) -> None:
+        """Mark the operation as failed (shown as an error in trace viewers).
+
+        Only a structured error type is accepted, and it is also the status
+        description: there is deliberately no free-text description parameter.
+        """
         span = self._span
         if span is None:
             return
         self.set({"error.type": error_type})
         try:
-            text: str | None = str(_clean(description or error_type))
+            text: str | None = safe_token(error_type)
         except Exception as exc:
             _report("prepare a span status", exc)
             text = None  # an error status without a description, never an uncleaned one
         _safely("set span status", lambda: span.set_status(Status(StatusCode.ERROR, text)), None)
 
     def record_exception(self, exc: BaseException) -> None:
-        """Record an exception's type and redacted message; no stack trace."""
+        """Record an exception's type name only: no message, no stack trace."""
         if self._span is None:
             return
         try:
-            type_name = type(exc).__qualname__
-            # str() runs the exception's own __str__, which can itself fail.
-            message = _safely("describe an exception", lambda: str(exc), None)
-            self.event("exception", {"exception.type": type_name, "exception.message": message})
-            self.fail(type_name, type_name if message is None else f"{type_name}: {message}")
+            type_name = type(exc).__name__
+            self.event("exception", {"exception.type": type_name})
+            self.fail(type_name)
         except Exception as error:
             _report("record an exception", error)
 
@@ -268,12 +285,22 @@ def configure_tracing(
         resource = Resource.create(
             {SERVICE_NAME: config.service_name, SERVICE_VERSION: __version__}
         )
-        provider = TracerProvider(resource=resource)
+        # No atexit hook: `shutdown_tracing` flushes within a deadline instead, so a
+        # hanging collector can never block interpreter exit.
+        provider = TracerProvider(resource=resource, shutdown_on_exit=False)
         try:
             if exporter is not None:
                 provider.add_span_processor(SimpleSpanProcessor(exporter))
             else:
-                provider.add_span_processor(BatchSpanProcessor(_configured_exporter(config)))
+                # Spans are queued and exported on a background thread, so a slow or
+                # unreachable collector never delays the run itself. A full queue
+                # drops spans rather than blocking.
+                provider.add_span_processor(
+                    BatchSpanProcessor(
+                        _configured_exporter(config),
+                        export_timeout_millis=config.export_timeout_s * 1000,
+                    )
+                )
         except Exception:
             # Shut the partly configured provider down, then re-raise the original
             # error for `_safely` to report. A shutdown failure is only reported, so it
@@ -294,6 +321,7 @@ def configure_tracing(
         return False
     _state.provider = provider
     _state.tracer = tracer
+    _state.shutdown_timeout_s = config.shutdown_timeout_s
     _safely(
         "log that tracing is enabled",
         lambda: logger.info(
@@ -305,18 +333,56 @@ def configure_tracing(
 
 
 def _configured_exporter(config: TelemetryConfig) -> SpanExporter:
-    # Only "console" exists so far; OTLP export to Jaeger is added in Stage 5B.
+    if config.exporter == "otlp":
+        # Imported only when selected, so disabled or console tracing never loads it.
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+        # endpoint=None defers to the standard OTEL_EXPORTER_OTLP_* variables.
+        return OTLPSpanExporter(endpoint=config.otlp_endpoint, timeout=config.export_timeout_s)
     # stderr keeps spans out of stdout, which carries the command's own output.
     return ConsoleSpanExporter(service_name=config.service_name, out=sys.stderr)
 
 
-def shutdown_tracing() -> None:
-    """Flush pending spans and disable tracing. Safe to call at any time."""
+def shutdown_tracing() -> bool:
+    """Flush pending spans and disable tracing. Safe to call at any time.
+
+    Never waits longer than the configured `shutdown_timeout_s`: the flush runs on a
+    daemon thread, and if the collector does not answer in time PatchPilot gives up
+    on the remaining spans instead of delaying the command's exit. Returns False if
+    the flush failed or was abandoned.
+    """
     provider = _state.provider
+    timeout = _state.shutdown_timeout_s
     _state.provider = None
     _state.tracer = None
-    if provider is not None:
-        _safely("shut tracing down", provider.shutdown, None)
+    if provider is None:
+        return True
+    return _shutdown_within(provider, timeout)
+
+
+def _shutdown_within(provider: TracerProvider, timeout_s: float) -> bool:
+    finished = threading.Event()
+    succeeded: list[bool] = []
+
+    def flush() -> None:
+        try:
+            provider.shutdown()
+            succeeded.append(True)
+        except Exception as exc:
+            _report("shut tracing down", exc)
+        finally:
+            finished.set()
+
+    def start() -> bool:
+        threading.Thread(target=flush, name="patchpilot-tracing-shutdown", daemon=True).start()
+        return True
+
+    if not _safely("start the tracing shutdown", start, False):
+        return False
+    if not finished.wait(timeout_s):
+        _report("flush spans before the shutdown deadline", TimeoutError())
+        return False
+    return bool(succeeded)
 
 
 @contextmanager

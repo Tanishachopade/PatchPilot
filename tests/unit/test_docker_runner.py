@@ -411,3 +411,37 @@ def test_grading_option_is_inserted_before_targets(tmp_path: Path) -> None:
 def test_only_allow_listed_pytest_options(option: str) -> None:
     with pytest.raises(ValueError, match="unsupported pytest option"):
         dr.DockerTestRunner(SandboxConfig(), pytest_options=[option])
+
+
+# -- extra labels (web worker) ------------------------------------------------------------
+
+
+def test_extra_labels_are_added_and_change_nothing_else() -> None:
+    plain = dr.DockerTestRunner(SandboxConfig())
+    labelled = dr.DockerTestRunner(
+        SandboxConfig(), labels={"patchpilot.web-job": "0123456789abcdef0123456789abcdef"}
+    )
+    args = (Path("/tmp/ws"), Path("/tmp/out"), "patchpilot-test-x", ["t.py"])
+    without, with_label = plain.build_command(*args), labelled.build_command(*args)
+    extra = ["--label", "patchpilot.web-job=0123456789abcdef0123456789abcdef"]
+    position = with_label.index(extra[1]) - 1
+    assert with_label[position : position + 2] == extra
+    assert with_label[:position] + with_label[position + 2 :] == without
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        {"other.key": "x"},
+        {"patchpilot": "x"},
+        {"patchpilot.web-job": "x,y"},
+        {"patchpilot.web-job": "--privileged"},
+        {"patchpilot.web-job": "a b"},
+        {"patchpilot.web-job": ""},
+        {"patchpilot.web-job": "x" * 65},
+        {"patchpilot.Web": "x"},
+    ],
+)
+def test_unsafe_labels_are_refused(labels: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match="unsupported container label"):
+        dr.DockerTestRunner(SandboxConfig(), labels=labels)

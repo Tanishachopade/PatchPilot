@@ -40,7 +40,7 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, Protocol
@@ -171,6 +171,8 @@ def run_capped(argv: list[str], timeout_s: float, env: dict[str, str]) -> Proces
     )
 
 
+_LABEL_KEY = re.compile(r"patchpilot\.[a-z][a-z-]{0,31}")
+_LABEL_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 
 
@@ -201,6 +203,7 @@ class DockerTestRunner:
         process_runner: ProcessRunner = run_capped,
         which: Callable[[str], str | None] = shutil.which,
         pytest_options: Sequence[str] = (),
+        labels: Mapping[str, str] | None = None,
     ) -> None:
         # pytest_options are chosen by trusted PatchPilot code (the evaluator), never
         # by the model, and are limited to an explicit allow-list.
@@ -208,6 +211,14 @@ class DockerTestRunner:
             if option not in ALLOWED_PYTEST_OPTIONS:
                 raise ValueError(f"unsupported pytest option: {option!r}")
         self._pytest_options = tuple(pytest_options)
+        # Extra container labels, set by trusted PatchPilot code (the web worker marks
+        # its containers so it can remove leftovers of a crashed run, and only those).
+        # Labels change no isolation setting; keys and values are strictly checked.
+        self._labels: tuple[str, ...] = ()
+        for key, value in (labels or {}).items():
+            if not _LABEL_KEY.fullmatch(key) or not _LABEL_VALUE.fullmatch(value):
+                raise ValueError(f"unsupported container label: {key!r}={value!r}")
+            self._labels += ("--label", f"{key}={value}")
         self._config = config
         self._run_process = process_runner
         self._which = which
@@ -227,6 +238,7 @@ class DockerTestRunner:
             cfg.docker_binary, "run", "--rm",
             "--name", container_name,
             "--label", "patchpilot=test-run",
+            *self._labels,
             "--pull", "never",
             "--network", "none",
             "--ipc", "private",
@@ -290,13 +302,12 @@ class DockerTestRunner:
             "patchpilot.tests.run",
             {
                 "patchpilot.tests.targets": len(targets),
-                "patchpilot.sandbox.image": self._config.image,
             },
         ) as test_span:
             result = self._run(workspace, targets)
             test_span.set(test_result_attributes(result))
             if result.status in (TestStatus.ERROR, TestStatus.TIMEOUT):
-                test_span.fail(result.status.value, result.note or None)
+                test_span.fail(result.status.value)
             return result
 
     def _run(self, workspace: Path, targets: Sequence[str]) -> TestRunResult:
